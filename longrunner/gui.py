@@ -6,6 +6,7 @@ import msvcrt
 import os
 import re
 import subprocess
+import sys
 import threading
 import tkinter as tk
 import time
@@ -19,7 +20,7 @@ from longrunner.appserver_runner import _default_original_plan_path, run_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.29"
+APP_VERSION = "0.6.30"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -196,6 +197,11 @@ UI_TEXT = {
         "confirm_policy": "确认策略",
         "project_scope": "项目边界",
         "network_access": "联网请求",
+        "completion_power_action": "完成后操作",
+        "completion_power_delay": "延迟（分钟）",
+        "notify_on_plan_done": "项目完成时桌面通知",
+        "notify_on_needs_user": "需要用户处理时桌面通知",
+        "auto_git_backup_on_done": "项目完成后自动提交并推送",
         "simple_mode": "简洁模式",
         "log_file": "日志文件",
         "conversation_save_path": "对话记录保存路径",
@@ -239,6 +245,10 @@ UI_TEXT = {
         "stop_all": "全部停止",
         "process_manager": "进程管理",
         "mobile_control": "手机控制",
+        "hide_to_tray": "隐藏到托盘",
+        "tray_hidden": "LongRunner 已在右下角托盘后台运行。",
+        "tray_restore": "打开主页面",
+        "tray_exit": "退出",
         "mobile_open": "手机控制：{url}",
         "pause_selected": "暂停勾选",
         "resume_selected": "继续勾选",
@@ -1348,6 +1358,7 @@ class _WindowsTrayIcon:
     LR_DEFAULTSIZE = 0x0040
     LR_SHARED = 0x8000
     NIIF_INFO = 0x00000001
+    IDI_APPLICATION = 32512
     RESTORE_MESSAGE_NAME = "CodexLongRunner.RestoreWindow.v1"
 
     def __init__(self, app: "LongRunnerApp", icon_path: Path) -> None:
@@ -1425,14 +1436,7 @@ class _WindowsTrayIcon:
             ]
 
         instance = self.kernel32.GetModuleHandleW(None)
-        self.hicon = self.user32.LoadImageW(
-            None,
-            self.icon_path,
-            self.IMAGE_ICON,
-            0,
-            0,
-            self.LR_LOADFROMFILE | self.LR_DEFAULTSIZE,
-        )
+        self.hicon = self._load_tray_icon()
         wc = _WndClass()
         wc.lpfnWndProc = ctypes.cast(wndproc, ctypes.c_void_p).value
         wc.hInstance = instance
@@ -1465,6 +1469,27 @@ class _WindowsTrayIcon:
         if self.hwnd:
             self.user32.DestroyWindow(self.hwnd)
         self.user32.UnregisterClassW(self.class_name, instance)
+
+    def _load_tray_icon(self):
+        if self.icon_path and Path(self.icon_path).exists():
+            hicon = self.user32.LoadImageW(
+                None,
+                self.icon_path,
+                self.IMAGE_ICON,
+                0,
+                0,
+                self.LR_LOADFROMFILE | self.LR_DEFAULTSIZE,
+            )
+            if hicon:
+                return hicon
+        try:
+            exe_path = str(Path(sys.executable).resolve())
+            hicon = self.shell32.ExtractIconW(None, exe_path, 0)
+            if hicon:
+                return hicon
+        except Exception:
+            pass
+        return self.user32.LoadIconW(None, ctypes.c_void_p(self.IDI_APPLICATION))
 
     def _show_menu(self) -> None:
         menu = self.user32.CreatePopupMenu()
@@ -3560,6 +3585,8 @@ class LongRunnerApp:
         self.root.withdraw()
         self.mobile_copy_status_var.set(self._t("tray_hidden"))
         self.root.after(2500, lambda: self.mobile_copy_status_var.set(""))
+        if self.tray_icon is not None:
+            self.tray_icon.notify(self._t("window_title"), self._t("tray_hidden"))
 
     def restore_from_tray(self) -> None:
         self._hidden_to_tray = False
