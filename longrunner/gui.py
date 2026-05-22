@@ -4,6 +4,7 @@ import ctypes
 import json
 import msvcrt
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from longrunner.appserver_runner import _default_original_plan_path, run_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.30"
+APP_VERSION = "0.6.35"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -1331,6 +1332,18 @@ class _NotifyIconData(ctypes.Structure):
     ]
 
 
+class _NotifyIconDataBasic(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+    ]
+
+
 class _WindowsTrayIcon:
     HWND_BROADCAST = 0xFFFF
     NIM_ADD = 0x00000000
@@ -1374,6 +1387,55 @@ class _WindowsTrayIcon:
         self._running = False
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+        self._error: str = ""
+        self._wndproc_ref = None
+        self._configure_win32_api()
+
+    def _configure_win32_api(self) -> None:
+        self.kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        self.kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        self.user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        self.user32.RegisterWindowMessageW.restype = wintypes.UINT
+        self.user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+        self.user32.RegisterClassW.restype = wintypes.ATOM
+        self.user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HINSTANCE,
+            wintypes.LPVOID,
+        ]
+        self.user32.CreateWindowExW.restype = wintypes.HWND
+        self.user32.DestroyWindow.argtypes = [wintypes.HWND]
+        self.user32.DestroyWindow.restype = wintypes.BOOL
+        self.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        self.user32.PostMessageW.restype = wintypes.BOOL
+        self.user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        self.user32.DefWindowProcW.restype = wintypes.LRESULT
+        self.user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        self.user32.LoadImageW.restype = wintypes.HANDLE
+        self.user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+        self.user32.LoadIconW.restype = wintypes.HICON
+        self.shell32.ExtractIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT]
+        self.shell32.ExtractIconW.restype = wintypes.HICON
+        self.shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
+        self.shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+        self.user32.CreatePopupMenu.restype = wintypes.HMENU
+        self.user32.TrackPopupMenu.restype = wintypes.UINT
 
     def start(self) -> None:
         if self._running:
@@ -1381,7 +1443,10 @@ class _WindowsTrayIcon:
         self._running = True
         self._thread = threading.Thread(target=self._thread_main, daemon=True)
         self._thread.start()
-        self._ready.wait(timeout=0.2)
+        self._ready.wait(timeout=5)
+        if not self.hwnd or self._error:
+            self._running = False
+            raise RuntimeError(self._error or "Tray icon did not become ready")
 
     def stop(self) -> None:
         if not self._running:
@@ -1401,6 +1466,17 @@ class _WindowsTrayIcon:
         nid.dwInfoFlags = self.NIIF_INFO
         self.shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
 
+    def _make_nid_basic(self, flags: int) -> _NotifyIconDataBasic:
+        nid = _NotifyIconDataBasic()
+        nid.cbSize = ctypes.sizeof(_NotifyIconDataBasic)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags | self.NIF_TIP
+        nid.uCallbackMessage = self.WM_TRAYICON
+        nid.hIcon = self.hicon
+        nid.szTip = "Codex LongRunner"
+        return nid
+
     def _make_nid(self, flags: int) -> _NotifyIconData:
         nid = _NotifyIconData()
         nid.cbSize = ctypes.sizeof(_NotifyIconData)
@@ -1413,62 +1489,72 @@ class _WindowsTrayIcon:
         return nid
 
     def _thread_main(self) -> None:
-        wndproc = ctypes.WINFUNCTYPE(
-            wintypes.LRESULT,
-            wintypes.HWND,
-            wintypes.UINT,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        )(self._wndproc)
+        try:
+            self._wndproc_ref = ctypes.WINFUNCTYPE(
+                wintypes.LRESULT,
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            )(self._wndproc)
 
-        class _WndClass(ctypes.Structure):
-            _fields_ = [
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", ctypes.c_void_p),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HCURSOR),
-                ("hbrBackground", wintypes.HBRUSH),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-            ]
+            class _WndClass(ctypes.Structure):
+                _fields_ = [
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", ctypes.c_void_p),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HCURSOR),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                ]
 
-        instance = self.kernel32.GetModuleHandleW(None)
-        self.hicon = self._load_tray_icon()
-        wc = _WndClass()
-        wc.lpfnWndProc = ctypes.cast(wndproc, ctypes.c_void_p).value
-        wc.hInstance = instance
-        wc.lpszClassName = self.class_name
-        self.user32.RegisterClassW(ctypes.byref(wc))
-        self.hwnd = self.user32.CreateWindowExW(
-            0,
-            self.class_name,
-            self.class_name,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            instance,
-            None,
-        )
-        nid = self._make_nid(flags=self.NIF_MESSAGE | self.NIF_ICON)
-        self.shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid))
-        self._ready.set()
+            instance = self.kernel32.GetModuleHandleW(None)
+            self.hicon = self._load_tray_icon()
+            wc = _WndClass()
+            wc.lpfnWndProc = ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value
+            wc.hInstance = instance
+            wc.lpszClassName = self.class_name
+            if not self.user32.RegisterClassW(ctypes.byref(wc)):
+                err = ctypes.get_last_error()
+                if err != 1410:
+                    raise ctypes.WinError(err)
+            self.hwnd = self.user32.CreateWindowExW(
+                0,
+                self.class_name,
+                self.class_name,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                instance,
+                None,
+            )
+            if not self.hwnd:
+                raise ctypes.WinError(ctypes.get_last_error())
+            nid = self._make_nid_basic(flags=self.NIF_MESSAGE | self.NIF_ICON)
+            if not self.shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self._ready.set()
 
-        msg = wintypes.MSG()
-        while self._running and self.user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) != 0:
-            self.user32.TranslateMessage(ctypes.byref(msg))
-            self.user32.DispatchMessageW(ctypes.byref(msg))
+            msg = wintypes.MSG()
+            while self._running and self.user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) != 0:
+                self.user32.TranslateMessage(ctypes.byref(msg))
+                self.user32.DispatchMessageW(ctypes.byref(msg))
 
-        self.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._make_nid(flags=0)))
-        if self.hwnd:
-            self.user32.DestroyWindow(self.hwnd)
-        self.user32.UnregisterClassW(self.class_name, instance)
+            self.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._make_nid_basic(flags=0)))
+            if self.hwnd:
+                self.user32.DestroyWindow(self.hwnd)
+            self.user32.UnregisterClassW(self.class_name, instance)
+        except BaseException as exc:
+            self._error = str(exc)
+            self._ready.set()
 
     def _load_tray_icon(self):
         if self.icon_path and Path(self.icon_path).exists():
@@ -1489,7 +1575,7 @@ class _WindowsTrayIcon:
                 return hicon
         except Exception:
             pass
-        return self.user32.LoadIconW(None, ctypes.c_void_p(self.IDI_APPLICATION))
+        return self.user32.LoadIconW(None, ctypes.c_wchar_p(self.IDI_APPLICATION))
 
     def _show_menu(self) -> None:
         menu = self.user32.CreatePopupMenu()
@@ -1523,17 +1609,17 @@ class _WindowsTrayIcon:
         )
         self.user32.DestroyMenu(menu)
         if cmd == self.ID_RESTORE:
-            self.app.root.after(0, self.app.restore_from_tray)
+            self.app.enqueue_tray_action("restore")
         elif cmd == self.ID_EXIT:
-            self.app.root.after(0, self.app.exit_from_tray)
+            self.app.enqueue_tray_action("exit")
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == self.restore_message:
-            self.app.root.after(0, self.app.restore_from_tray)
+            self.app.enqueue_tray_action("restore")
             return 0
         if msg == self.WM_TRAYICON:
             if lparam == self.WM_LBUTTONUP:
-                self.app.root.after(0, self.app.restore_from_tray)
+                self.app.enqueue_tray_action("restore")
                 return 0
             if lparam == self.WM_RBUTTONUP:
                 self._show_menu()
@@ -1729,6 +1815,19 @@ def _acquire_app_lock(settings_path: Path) -> object | None:
         return handle
     except Exception:
         return None
+
+
+def _restore_request_path(settings_path: Path) -> Path:
+    return settings_path.parent / "restore.request"
+
+
+def _write_restore_request(settings_path: Path) -> None:
+    try:
+        path = _restore_request_path(settings_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(time.time()), encoding="utf-8")
+    except Exception:
+        pass
 
 
 class ProjectPanel:
@@ -3363,10 +3462,14 @@ class LongRunnerApp:
         self.mobile_server: MobileControlServer | None = None
         self.tray_icon: _WindowsTrayIcon | None = None
         self._hidden_to_tray = False
+        self._tray_actions: "queue.Queue[str]" = queue.Queue()
+        self._last_restore_request = 0.0
 
         self._configure_stable_theme()
-        self._start_tray_icon()
         self._build_ui()
+        self._start_tray_icon()
+        self._poll_tray_actions()
+        self._poll_restore_request()
         self._load_projects(settings)
         self._sync_tab_titles()
         self._start_process_status_poll()
@@ -3389,8 +3492,37 @@ class LongRunnerApp:
             tray = _WindowsTrayIcon(self, Path("installer/assets/CodexLongRunner.ico").resolve())
             tray.start()
             self.tray_icon = tray
-        except Exception:
+            self.mobile_copy_status_var.set("")
+        except Exception as exc:
             self.tray_icon = None
+            self.mobile_copy_status_var.set(f"托盘图标启动失败：{exc}")
+
+    def enqueue_tray_action(self, action: str) -> None:
+        self._tray_actions.put(action)
+
+    def _poll_tray_actions(self) -> None:
+        while True:
+            try:
+                action = self._tray_actions.get_nowait()
+            except queue.Empty:
+                break
+            if action == "restore":
+                self.restore_from_tray()
+            elif action == "exit":
+                self.exit_from_tray()
+        self.root.after(120, self._poll_tray_actions)
+
+    def _poll_restore_request(self) -> None:
+        try:
+            path = _restore_request_path(self.settings_path)
+            if path.exists():
+                value = float(path.read_text(encoding="utf-8").strip() or "0")
+                if value > self._last_restore_request:
+                    self._last_restore_request = value
+                    self.restore_from_tray()
+        except Exception:
+            pass
+        self.root.after(500, self._poll_restore_request)
 
     def _get_settings_path(self) -> Path:
         return _default_settings_path()
@@ -3978,6 +4110,7 @@ def main() -> None:
     app_settings = _default_settings_path()
     app_lock = _acquire_app_lock(app_settings)
     if app_lock is None:
+        _write_restore_request(app_settings)
         if not _restore_existing_app_window():
             messagebox.showinfo("Codex LongRunner", "Codex LongRunner 已经在后台运行。")
         root.destroy()
