@@ -19,7 +19,7 @@ from longrunner.appserver_runner import _default_original_plan_path, run_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.25"
+APP_VERSION = "0.6.26"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -1322,6 +1322,7 @@ class _NotifyIconData(ctypes.Structure):
 
 
 class _WindowsTrayIcon:
+    HWND_BROADCAST = 0xFFFF
     NIM_ADD = 0x00000000
     NIM_MODIFY = 0x00000001
     NIM_DELETE = 0x00000002
@@ -1347,6 +1348,7 @@ class _WindowsTrayIcon:
     LR_DEFAULTSIZE = 0x0040
     LR_SHARED = 0x8000
     NIIF_INFO = 0x00000001
+    RESTORE_MESSAGE_NAME = "CodexLongRunner.RestoreWindow.v1"
 
     def __init__(self, app: "LongRunnerApp", icon_path: Path) -> None:
         self.app = app
@@ -1356,6 +1358,7 @@ class _WindowsTrayIcon:
         self.kernel32 = ctypes.windll.kernel32
         self.hwnd = wintypes.HWND()
         self.hicon = wintypes.HICON()
+        self.restore_message = self.user32.RegisterWindowMessageW(self.RESTORE_MESSAGE_NAME)
         self.class_name = f"CodexLongRunnerTray_{os.getpid()}"
         self._running = False
         self._thread: threading.Thread | None = None
@@ -1500,6 +1503,9 @@ class _WindowsTrayIcon:
             self.app.root.after(0, self.app.exit_from_tray)
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == self.restore_message:
+            self.app.root.after(0, self.app.restore_from_tray)
+            return 0
         if msg == self.WM_TRAYICON:
             if lparam == self.WM_LBUTTONUP:
                 self.app.root.after(0, self.app.restore_from_tray)
@@ -1511,6 +1517,19 @@ class _WindowsTrayIcon:
             self.user32.PostQuitMessage(0)
             return 0
         return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+def _restore_existing_app_window() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        msg = user32.RegisterWindowMessageW(_WindowsTrayIcon.RESTORE_MESSAGE_NAME)
+        if not msg:
+            return False
+        return bool(user32.PostMessageW(_WindowsTrayIcon.HWND_BROADCAST, msg, 0, 0))
+    except Exception:
+        return False
 
 
 def _normalize_completion_power_action(value: object) -> str:
@@ -3932,7 +3951,8 @@ def main() -> None:
     app_settings = _default_settings_path()
     app_lock = _acquire_app_lock(app_settings)
     if app_lock is None:
-        messagebox.showerror("Codex LongRunner", "Codex LongRunner 已经打开。请只保留一个窗口。")
+        if not _restore_existing_app_window():
+            messagebox.showinfo("Codex LongRunner", "Codex LongRunner 已经在后台运行。")
         root.destroy()
         return
     root._longrunner_app_lock = app_lock  # type: ignore[attr-defined]
