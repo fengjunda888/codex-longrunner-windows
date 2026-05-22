@@ -26,6 +26,75 @@ class AppServerError(RuntimeError):
     pass
 
 
+class ThreadUnavailableError(AppServerError):
+    pass
+
+
+TRANSIENT_ERROR_PATTERNS = (
+    "429",
+    "524",
+    "reconnecting",
+    "rate limit",
+    "temporarily",
+    "timeout",
+    "timed out",
+    "network",
+    "connection",
+    "connect",
+    "broken pipe",
+    "reset",
+    "app-server process is not running",
+    "desktop app-server",
+)
+
+
+THREAD_UNAVAILABLE_PATTERNS = (
+    "thread not found",
+    "thread id",
+    "unknown thread",
+    "no thread",
+    "not found",
+)
+
+
+def _is_transient_runner_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(pattern in text for pattern in TRANSIENT_ERROR_PATTERNS)
+
+
+def _is_thread_unavailable_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return "thread" in text and any(pattern in text for pattern in THREAD_UNAVAILABLE_PATTERNS)
+
+
+def _sleep_for_reconnect(
+    log_path: Path,
+    pause_event: "object | None",
+    stop_event: "object | None",
+    label: str,
+    attempt: int,
+) -> bool:
+    delay = min(120, max(5, 5 * attempt))
+    _write_log(log_path, f"TRANSIENT_RETRY_WAIT: {label} attempt={attempt} delay={delay}s")
+    _write_conversation_event(
+        log_path,
+        "status",
+        f"临时连接问题，等待恢复后继续：{label}",
+        marker="RECONNECTING",
+        retry_attempt=attempt,
+        retry_delay_seconds=delay,
+    )
+    end_at = time.time() + delay
+    while time.time() < end_at:
+        if _event_is_set(stop_event):
+            _write_log(log_path, "TRANSIENT_RETRY_STOP: stop requested")
+            return False
+        if _wait_if_paused(pause_event, stop_event, log_path):
+            return False
+        time.sleep(1.0)
+    return True
+
+
 def _now_ts() -> str:
     return _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -499,6 +568,8 @@ class _AppServerConnection:
         model: str = "",
         effort: str = "medium",
         sandbox: str = "danger-full-access",
+        pause_event: "object | None" = None,
+        stop_event: "object | None" = None,
     ) -> None:
         self.project_root = project_root
         self.log_path = log_path
@@ -507,6 +578,8 @@ class _AppServerConnection:
         self.model = (model or "").strip()
         self.effort = effort if effort in {"low", "medium", "high", "xhigh"} else "medium"
         self.sandbox = sandbox if sandbox in {"danger-full-access", "workspace-write"} else "danger-full-access"
+        self.pause_event = pause_event
+        self.stop_event = stop_event
         self.proc: subprocess.Popen[str] | None = None
         self.queue: "queue.Queue[dict]" = queue.Queue()
         self.stash: list[dict] = []
@@ -525,6 +598,8 @@ class _AppServerConnection:
     def start(self) -> None:
         if self.proc is not None:
             return
+        self.queue = queue.Queue()
+        self.stash = []
         creationflags = 0
         try:
             if os.name == "nt":
@@ -805,7 +880,7 @@ class _AppServerConnection:
                 deduped.append(text)
         return "\n".join(deduped[-5:]).strip()
 
-    def start_thread(self, title: str) -> str:
+    def _start_thread_once(self, title: str) -> str:
         params = {
             "cwd": str(self.project_root),
             "approvalPolicy": "never",
@@ -832,7 +907,23 @@ class _AppServerConnection:
         self.request("thread/name/set", {"threadId": thread_id, "name": title}, timeout=15.0)
         return thread_id
 
-    def run_turn(self, thread_id: str, prompt: str, timeout: float = 900.0) -> str:
+    def start_thread(self, title: str) -> str:
+        attempt = 0
+        while True:
+            try:
+                if self.proc is None:
+                    self.start()
+                return self._start_thread_once(title)
+            except BaseException as exc:
+                if not _is_transient_runner_error(exc):
+                    raise
+                attempt += 1
+                _write_log(self.log_path, f"TRANSIENT_START_THREAD: {exc}")
+                self.close()
+                if not _sleep_for_reconnect(self.log_path, self.pause_event, self.stop_event, "start_thread", attempt):
+                    raise
+
+    def _run_turn_once(self, thread_id: str, prompt: str, timeout: float = 900.0) -> str:
         req_id = self.next_id
         self.next_id += 1
         final_answers: list[str] = []
@@ -938,6 +1029,24 @@ class _AppServerConnection:
                         continue
                     _write_log(self.log_path, "WARN: turn/completed arrived before turn/start response")
                 return text
+
+    def run_turn(self, thread_id: str, prompt: str, timeout: float = 900.0) -> str:
+        attempt = 0
+        while True:
+            try:
+                if self.proc is None:
+                    self.start()
+                return self._run_turn_once(thread_id, prompt, timeout=timeout)
+            except BaseException as exc:
+                if _is_thread_unavailable_error(exc):
+                    raise ThreadUnavailableError(str(exc)) from exc
+                if not _is_transient_runner_error(exc):
+                    raise
+                attempt += 1
+                _write_log(self.log_path, f"TRANSIENT_RUN_TURN: thread={thread_id} error={exc}")
+                self.close()
+                if not _sleep_for_reconnect(self.log_path, self.pause_event, self.stop_event, "run_turn", attempt):
+                    raise
 
 
 def _extract_turn_text(turn: dict) -> str:
@@ -1133,7 +1242,16 @@ def _run_loop_impl(
     current_thread_id: Optional[str] = None
     first_prompt_in_thread = True
 
-    with _AppServerConnection(project_root, log_path, run_mode=run_mode, model=model, effort=effort, sandbox=sandbox) as conn:
+    with _AppServerConnection(
+        project_root,
+        log_path,
+        run_mode=run_mode,
+        model=model,
+        effort=effort,
+        sandbox=sandbox,
+        pause_event=pause_event,
+        stop_event=stop_event,
+    ) as conn:
         if preflight_summary:
             title = _fmt_session_title(session_base_name, session_number)
             current_thread_id = conn.start_thread(title)
@@ -1170,13 +1288,33 @@ def _run_loop_impl(
                 )
                 _write_log(log_path, "FINAL_AUDIT: checklist complete; verifying against original plan and repository state")
                 _write_conversation_event(log_path, "prompt", audit_prompt, thread_id=current_thread_id, step="", marker="FINAL_AUDIT")
-                audit_out = conn.run_turn(current_thread_id, audit_prompt)
+                try:
+                    audit_out = conn.run_turn(current_thread_id, audit_prompt)
+                except ThreadUnavailableError as exc:
+                    _write_log(log_path, f"THREAD_UNAVAILABLE_FINAL_AUDIT: {exc}")
+                    _write_conversation_event(log_path, "status", "Codex 对话暂不可用，LongRunner 会新开对话继续最终审计。", marker="THREAD_RECOVER")
+                    conn.close()
+                    current_thread_id = None
+                    first_prompt_in_thread = True
+                    session_number += 1
+                    time.sleep(poll_seconds)
+                    continue
                 audit_marker = _extract_completion_marker(audit_out)
                 _write_conversation_event(log_path, "assistant", audit_out, thread_id=current_thread_id, step="", marker=audit_marker or "FINAL_AUDIT")
                 if audit_marker == "PLAN_AUDIT_DONE":
                     done_prompt = _build_completion_summary_prompt(project_root)
                     _write_conversation_event(log_path, "prompt", done_prompt, thread_id=current_thread_id, step="")
-                    done_out = conn.run_turn(current_thread_id, done_prompt)
+                    try:
+                        done_out = conn.run_turn(current_thread_id, done_prompt)
+                    except ThreadUnavailableError as exc:
+                        _write_log(log_path, f"THREAD_UNAVAILABLE_COMPLETION_SUMMARY: {exc}")
+                        _write_conversation_event(log_path, "status", "Codex 对话暂不可用，LongRunner 会新开对话继续完成收尾。", marker="THREAD_RECOVER")
+                        conn.close()
+                        current_thread_id = None
+                        first_prompt_in_thread = True
+                        session_number += 1
+                        time.sleep(poll_seconds)
+                        continue
                     _write_conversation_event(log_path, "assistant", done_out, thread_id=current_thread_id, step="", marker="DONE")
                     _write_log(log_path, "DONE: final audit passed")
                     return 0
@@ -1267,7 +1405,25 @@ def _run_loop_impl(
                     step=step,
                     continue_count=continue_count,
                 )
-                out = conn.run_turn(current_thread_id, prompt)
+                try:
+                    out = conn.run_turn(current_thread_id, prompt)
+                except ThreadUnavailableError as exc:
+                    _write_log(log_path, f"THREAD_UNAVAILABLE_STEP: step={step} error={exc}")
+                    _write_conversation_event(
+                        log_path,
+                        "status",
+                        "Codex 对话暂不可用，LongRunner 会新开对话继续当前计划项。",
+                        thread_id=current_thread_id,
+                        step=step,
+                        marker="THREAD_RECOVER",
+                    )
+                    conn.close()
+                    current_thread_id = None
+                    first_prompt_in_thread = True
+                    session_number += 1
+                    prompt = _build_step_prompt_policy(step, confirm_policy, project_root, project_scope, network_access, plan_path, original_plan_path)
+                    time.sleep(poll_seconds)
+                    continue
                 marker = _extract_completion_marker(out)
                 _write_conversation_event(
                     log_path,

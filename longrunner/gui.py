@@ -19,7 +19,7 @@ from longrunner.appserver_runner import _default_original_plan_path, run_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.23"
+APP_VERSION = "0.6.24"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
