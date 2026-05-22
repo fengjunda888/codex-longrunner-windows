@@ -361,7 +361,8 @@ def _confirm_instruction(
         return (
             "Do not interrupt until the plan is complete. "
             f"{scope_text} {network_text} "
-            "Do not ask the user unless AGENTS.md forbids the action, the action would delete/overwrite/deploy/change server or system configuration, or the action violates the outside-project policy."
+            "If a subtask is blocked by credentials, live data, user confirmation, devices, or external dependencies, finish every remaining part that can be done without the user, record the concrete blocker, and keep the main run moving. "
+            "Do not ask the user unless AGENTS.md forbids the action, the action would delete/overwrite/deploy/change server or system configuration, the outside-project policy would be violated, or there is truly no remaining project work that can continue."
         )
     if confirm_policy == "auto_continue":
         return (
@@ -369,6 +370,29 @@ def _confirm_instruction(
             f"there is clear irreversible risk, or the action violates the outside-project policy. {scope_text} {network_text}"
         )
     return f"Pause and end with NEEDS_USER when user confirmation, permissions, external dependencies, high risk, or an outside-project policy violation is involved. {scope_text} {network_text}"
+
+
+def _build_no_interrupt_recovery_prompt(
+    step_text: str,
+    project_root: Path | None = None,
+    project_scope: str = "outside_readonly",
+    network_access: str = "network_disabled",
+    plan_path: Path | None = None,
+    original_plan_path: Path | None = None,
+) -> str:
+    plan_ref = _display_plan_path(plan_path, project_root)
+    original_ref = _display_plan_path(original_plan_path, project_root)
+    return (
+        f"Continue the plan without interrupting the user. The current item is still: {step_text}\n"
+        f"Use {original_ref} as the authoritative plan. {plan_ref} is only navigation.\n"
+        "Do not output NEEDS_USER now.\n"
+        "If this item is blocked by credentials, live data, manual approval, a device, or an unavailable external dependency:\n"
+        "1. Finish every remaining part of this item that can be done without the user.\n"
+        "2. Clearly state the exact remaining blocker and what you completed.\n"
+        "3. Then end with a separate line: STEP_DONE\n"
+        "This lets LongRunner continue later plan items and revisit the blocker during the final audit.\n"
+        "Only output NEEDS_USER if AGENTS.md forbids any safe continuation or the whole project has no remaining work that can proceed."
+    )
 
 
 def _build_step_prompt_policy(
@@ -1458,6 +1482,26 @@ def _run_loop_impl(
                     return 4
 
                 if marker == "NEEDS_USER":
+                    if confirm_policy == "no_interrupt":
+                        _write_log(log_path, f"DEFER_USER_UNTIL_END: {step}")
+                        _write_conversation_event(
+                            log_path,
+                            "status",
+                            f"当前项存在需要用户处理的阻塞，LongRunner 将先不打扰用户，继续推进其余可完成工作：{step}",
+                            step=step,
+                            marker="DEFER_USER",
+                        )
+                        continue_count += 1
+                        prompt = _build_no_interrupt_recovery_prompt(
+                            step,
+                            project_root,
+                            project_scope,
+                            network_access,
+                            plan_path,
+                            original_plan_path,
+                        )
+                        time.sleep(poll_seconds)
+                        continue
                     _write_log(log_path, f"BLOCKED: {step}")
                     _write_conversation_event(log_path, "status", f"需要人工确认：{step}", step=step, marker="NEEDS_USER")
                     _write_text(plan_path, _append_plan_blocked(plan_text, step, "needs user confirmation"))
@@ -1477,6 +1521,25 @@ def _run_loop_impl(
 
                 continue_count += 1
                 if continue_count >= 20:
+                    if confirm_policy == "no_interrupt" and continue_count < 40:
+                        _write_log(log_path, f"AMBIGUOUS_LIMIT_RECOVER: {step} count={continue_count}")
+                        _write_conversation_event(
+                            log_path,
+                            "status",
+                            f"当前项长时间没有明确结束标记，LongRunner 继续要求 Codex 在不打扰用户的前提下收尾并推进：{step}",
+                            step=step,
+                            marker="DEFER_USER",
+                        )
+                        prompt = _build_no_interrupt_recovery_prompt(
+                            step,
+                            project_root,
+                            project_scope,
+                            network_access,
+                            plan_path,
+                            original_plan_path,
+                        )
+                        time.sleep(poll_seconds)
+                        continue
                     _write_log(log_path, f"AMBIGUOUS_LIMIT: {step} count={continue_count}")
                     _write_conversation_event(
                         log_path,

@@ -21,6 +21,7 @@ from longrunner.appserver_runner import (
     _build_next_step_prompt,
     _build_step_prompt,
     _build_continue_prompt_policy,
+    _build_no_interrupt_recovery_prompt,
     _build_next_step_prompt_policy,
     _build_step_prompt_policy,
     _conversation_path,
@@ -563,6 +564,26 @@ def run_ui_loop(
                 return 1
 
             if marker == "NEEDS_USER":
+                if confirm_policy == "no_interrupt":
+                    _write_log(log_path, f"UI_DEFER_USER_UNTIL_END: {step}")
+                    _write_conversation_event(
+                        log_path,
+                        "status",
+                        f"当前项存在需要用户处理的阻塞，LongRunner 将先不打扰用户，继续推进其余可完成工作：{step}",
+                        step=step,
+                        marker="DEFER_USER",
+                    )
+                    continue_count += 1
+                    prompt = _build_no_interrupt_recovery_prompt(
+                        step,
+                        project_root,
+                        project_scope,
+                        network_access,
+                        plan_path,
+                        original_plan_path,
+                    )
+                    time.sleep(poll_seconds)
+                    continue
                 _write_log(log_path, f"UI_BLOCKED: {step}")
                 _write_conversation_event(log_path, "status", f"需要人工确认：{step}", step=step, marker="NEEDS_USER")
                 _write_text(plan_path, _append_plan_blocked(plan_text, step, "needs user confirmation"))
@@ -576,6 +597,25 @@ def run_ui_loop(
 
             continue_count += 1
             if continue_count >= 20:
+                if confirm_policy == "no_interrupt" and continue_count < 40:
+                    _write_log(log_path, f"UI_AMBIGUOUS_LIMIT_RECOVER: {step} count={continue_count}")
+                    _write_conversation_event(
+                        log_path,
+                        "status",
+                        f"当前项长时间没有明确结束标记，LongRunner 继续要求 Codex 在不打扰用户的前提下收尾并推进：{step}",
+                        step=step,
+                        marker="DEFER_USER",
+                    )
+                    prompt = _build_no_interrupt_recovery_prompt(
+                        step,
+                        project_root,
+                        project_scope,
+                        network_access,
+                        plan_path,
+                        original_plan_path,
+                    )
+                    time.sleep(poll_seconds)
+                    continue
                 _write_log(log_path, f"UI_AMBIGUOUS_LIMIT: {step} count={continue_count}")
                 _write_conversation_event(
                     log_path,
