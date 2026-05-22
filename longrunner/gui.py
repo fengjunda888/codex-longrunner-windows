@@ -19,7 +19,7 @@ from longrunner.appserver_runner import _default_original_plan_path, run_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.26"
+APP_VERSION = "0.6.28"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -1370,7 +1370,7 @@ class _WindowsTrayIcon:
         self._running = True
         self._thread = threading.Thread(target=self._thread_main, daemon=True)
         self._thread.start()
-        self._ready.wait(timeout=5)
+        self._ready.wait(timeout=0.2)
 
     def stop(self) -> None:
         if not self._running:
@@ -3341,11 +3341,11 @@ class LongRunnerApp:
 
         self._configure_stable_theme()
         self._start_tray_icon()
-        self._start_mobile_server()
         self._build_ui()
         self._load_projects(settings)
         self._sync_tab_titles()
         self._start_process_status_poll()
+        self.root.after(120, self._start_mobile_server)
 
     def _start_mobile_server(self) -> None:
         try:
