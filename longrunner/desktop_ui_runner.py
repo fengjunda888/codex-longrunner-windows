@@ -33,8 +33,10 @@ from longrunner.appserver_runner import (
     _find_codex_app_server_exe,
     _find_next_plan_item,
     _fmt_session_title,
+    _is_transient_runner_error,
     _mark_plan_done,
     _read_text,
+    _sleep_for_reconnect,
     _write_log,
     _write_text,
     _write_conversation_event,
@@ -258,7 +260,15 @@ def _extract_agent_text(path: Path, start_size: int) -> str:
     return "\n".join(deduped[-5:]).strip()
 
 
-def _wait_for_ui_turn(before_path: Optional[Path], before_size: int, log_path: Path, step_text: str = "", timeout: float = 900.0) -> str:
+def _wait_for_ui_turn(
+    before_path: Optional[Path],
+    before_size: int,
+    log_path: Path,
+    step_text: str = "",
+    timeout: float = 900.0,
+    pause_event: "object | None" = None,
+    stop_event: "object | None" = None,
+) -> str:
     deadline = time.time() + timeout
     active_path = before_path
     start_size = before_size
@@ -268,6 +278,10 @@ def _wait_for_ui_turn(before_path: Optional[Path], before_size: int, log_path: P
     stable_seconds = 30.0
 
     while time.time() < deadline:
+        if _event_is_set(stop_event):
+            raise DesktopUiError("Stop requested while waiting for Codex Desktop UI turn")
+        if _wait_if_paused(pause_event, stop_event, log_path):
+            raise DesktopUiError("Stop requested while Codex Desktop UI turn was paused")
         newest = _newest_rollout()
         if newest and (active_path is None or newest.stat().st_mtime_ns >= _rollout_stamp(active_path)[0]):
             if active_path != newest:
@@ -329,14 +343,46 @@ def _latest_tokens_for_project(project_root: Path) -> int:
         return -1
 
 
-def _send_and_wait(prompt: str, log_path: Path, *, new_thread: bool = False, step_text: str = "") -> str:
-    before = _newest_rollout()
-    before_size = _rollout_stamp(before)[1]
-    _focus_codex_window(log_path)
-    if new_thread:
-        _new_thread_via_ui(log_path)
-    _send_prompt_via_ui(prompt, log_path)
-    return _wait_for_ui_turn(before, before_size, log_path, step_text=step_text)
+def _send_and_wait(
+    project_root: Path,
+    prompt: str,
+    log_path: Path,
+    *,
+    new_thread: bool = False,
+    step_text: str = "",
+    pause_event: "object | None" = None,
+    stop_event: "object | None" = None,
+) -> str:
+    attempt = 0
+    while True:
+        if _event_is_set(stop_event):
+            raise DesktopUiError("Stop requested before Codex Desktop UI turn")
+        try:
+            before = _newest_rollout()
+            before_size = _rollout_stamp(before)[1]
+            _focus_codex_window(log_path)
+            if new_thread:
+                _new_thread_via_ui(log_path)
+            _send_prompt_via_ui(prompt, log_path)
+            return _wait_for_ui_turn(
+                before,
+                before_size,
+                log_path,
+                step_text=step_text,
+                pause_event=pause_event,
+                stop_event=stop_event,
+            )
+        except BaseException as exc:
+            if _event_is_set(stop_event):
+                raise
+            if not (isinstance(exc, DesktopUiError) or _is_transient_runner_error(exc)):
+                raise
+            attempt += 1
+            _write_log(log_path, f"UI_TRANSIENT_RETRY: attempt={attempt} error={exc}")
+            if not _sleep_for_reconnect(log_path, pause_event, stop_event, "desktop_ui", attempt):
+                raise
+            _open_codex_desktop(project_root, log_path)
+            time.sleep(3.0)
 
 
 def run_ui_loop(
@@ -418,14 +464,14 @@ def run_ui_loop(
             )
             _write_log(log_path, "UI_FINAL_AUDIT: checklist complete; verifying against original plan and repository state")
             _write_conversation_event(log_path, "prompt", audit_prompt, step="", marker="FINAL_AUDIT")
-            audit_out = _send_and_wait(audit_prompt, log_path)
+            audit_out = _send_and_wait(project_root, audit_prompt, log_path, pause_event=pause_event, stop_event=stop_event)
             audit_marker = _extract_completion_marker(audit_out)
             _write_conversation_event(log_path, "assistant", audit_out, step="", marker=audit_marker or "FINAL_AUDIT")
             if audit_marker == "PLAN_AUDIT_DONE":
                 _write_log(log_path, "UI_DONE: final audit passed")
                 done_prompt = _build_completion_summary_prompt(project_root)
                 _write_conversation_event(log_path, "prompt", done_prompt, step="")
-                done_out = _send_and_wait(done_prompt, log_path)
+                done_out = _send_and_wait(project_root, done_prompt, log_path, pause_event=pause_event, stop_event=stop_event)
                 _write_conversation_event(log_path, "assistant", done_out, step="", marker="DONE")
                 return 0
             reopen_items = _extract_reopen_items(audit_out)
@@ -483,7 +529,15 @@ def run_ui_loop(
                 continue_count=continue_count,
                 new_thread=new_thread,
             )
-            out = _send_and_wait(prompt, log_path, new_thread=new_thread, step_text=step)
+            out = _send_and_wait(
+                project_root,
+                prompt,
+                log_path,
+                new_thread=new_thread,
+                step_text=step,
+                pause_event=pause_event,
+                stop_event=stop_event,
+            )
             marker = _extract_completion_marker(out)
             _write_conversation_event(
                 log_path,
