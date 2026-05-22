@@ -4,6 +4,7 @@ import html
 import json
 import secrets
 import socket
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -22,6 +23,62 @@ def _local_lan_ip() -> str:
         return "127.0.0.1"
     finally:
         sock.close()
+
+
+def _candidate_lan_ips() -> list[str]:
+    values: list[str] = []
+
+    def add(value: str) -> None:
+        value = value.strip()
+        if not value or value.startswith("127.") or value.startswith("169.254."):
+            return
+        if value not in values:
+            values.append(value)
+
+    try:
+        add(_local_lan_ip())
+    except Exception:
+        pass
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(str(item[4][0]))
+    except Exception:
+        pass
+    try:
+        output = subprocess.check_output(["ipconfig"], text=True, encoding="utf-8", errors="ignore")
+        for line in output.splitlines():
+            if "IPv4" not in line:
+                continue
+            _, _, value = line.partition(":")
+            add(value)
+    except Exception:
+        pass
+    return values or ["127.0.0.1"]
+
+
+def _missing_token_page() -> bytes:
+    return """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LongRunner Mobile</title>
+<style>
+body { margin: 0; padding: 24px; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: #f8fafc; color: #111827; }
+.box { max-width: 560px; margin: 40px auto; padding: 18px; border: 1px solid #d7dee8; border-radius: 8px; background: #fff; }
+h1 { margin: 0 0 10px; font-size: 20px; }
+p { line-height: 1.6; color: #475569; }
+</style>
+</head>
+<body>
+<div class="box">
+<h1>手机控制链接不完整</h1>
+<p>请从 LongRunner 桌面端复制完整链接，链接末尾需要带 token。只输入 IP 和端口会被拒绝。</p>
+<p>如果仍打不开，手机和电脑需要在同一个局域网，并尝试桌面端显示的其他地址。</p>
+</div>
+</body>
+</html>
+""".encode("utf-8")
 
 
 def _page(token: str) -> bytes:
@@ -164,11 +221,12 @@ function render(data) {{
       <div class="meta">
         <span>计划：${{esc(p.plan_file)}}</span>
         <span>上下文：${{esc(p.context_usage || "-")}}</span>
+        <span>${{p.needs_user ? "需要用户处理" : ""}}</span>
       </div>
       <div class="actions">
         <button class="primary" onclick="control(${{p.index}}, 'run')" ${{p.running ? "disabled" : ""}}>运行</button>
         <button class="warn" onclick="control(${{p.index}}, 'pause')" ${{(!p.running || p.paused || p.stopping) ? "disabled" : ""}}>暂停</button>
-        <button onclick="control(${{p.index}}, 'resume')" ${{(!p.running || !p.paused || p.stopping) ? "disabled" : ""}}>继续</button>
+        <button onclick="control(${{p.index}}, 'resume')" ${{(!(p.paused || p.needs_user) || p.stopping) ? "disabled" : ""}}>继续</button>
         <button class="danger" onclick="control(${{p.index}}, 'stop')" ${{!p.running ? "disabled" : ""}}>停止</button>
       </div>
       <pre>${{esc(p.conversation_tail || "暂无对话输出")}}</pre>
@@ -199,13 +257,17 @@ class MobileControlServer:
         self.port = port
         self.token = secrets.token_urlsafe(18)
         self.host = "0.0.0.0"
-        self.lan_ip = _local_lan_ip()
+        self.lan_ips = _candidate_lan_ips()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
 
     @property
     def url(self) -> str:
-        return f"http://{self.lan_ip}:{self.port}/?token={self.token}"
+        return self.urls[0]
+
+    @property
+    def urls(self) -> list[str]:
+        return [f"http://{ip}:{self.port}/?token={self.token}" for ip in self.lan_ips]
 
     def start(self) -> None:
         if self.httpd is not None:
@@ -236,7 +298,7 @@ class MobileControlServer:
                 parsed = urlparse(self.path)
                 if parsed.path == "/":
                     if not self._token_ok():
-                        self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                        self._send(200, _missing_token_page(), "text/html; charset=utf-8")
                         return
                     self._send(200, _page(owner.token), "text/html; charset=utf-8")
                     return

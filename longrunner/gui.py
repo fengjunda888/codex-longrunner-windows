@@ -19,7 +19,7 @@ from longrunner.appserver_runner import _default_original_plan_path, run_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.22"
+APP_VERSION = "0.6.23"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -30,6 +30,7 @@ DEFAULT_COMPLETION_POWER_ACTION = "none"
 DEFAULT_COMPLETION_POWER_DELAY_MINUTES = 0
 DEFAULT_NOTIFY_ON_PLAN_DONE = True
 DEFAULT_NOTIFY_ON_NEEDS_USER = True
+DEFAULT_AUTO_GIT_BACKUP_ON_DONE = True
 
 LANGUAGE_VALUES = ("zh", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "pt", "ru")
 LANGUAGE_LABELS = {
@@ -92,6 +93,7 @@ UI_TEXT = {
         "completion_power_delay": "Delay (minutes)",
         "notify_on_plan_done": "Desktop notify on project completion",
         "notify_on_needs_user": "Desktop notify when approval is needed",
+        "auto_git_backup_on_done": "Auto commit and push when project completes",
         "simple_mode": "Simple mode",
         "log_file": "Log file",
         "conversation_save_path": "Conversation save path",
@@ -1539,6 +1541,7 @@ class RunnerState:
     running: bool = False
     paused: bool = False
     stopping: bool = False
+    needs_user: bool = False
     thread: threading.Thread | None = None
     stop_event: threading.Event | None = None
     pause_event: threading.Event | None = None
@@ -1724,6 +1727,7 @@ class ProjectPanel:
         self.completion_power_delay_var = tk.IntVar(value=max(0, int(initial.get("completion_power_delay_minutes") or DEFAULT_COMPLETION_POWER_DELAY_MINUTES)))
         self.notify_on_plan_done_var = tk.BooleanVar(value=bool(initial.get("notify_on_plan_done", DEFAULT_NOTIFY_ON_PLAN_DONE)))
         self.notify_on_needs_user_var = tk.BooleanVar(value=bool(initial.get("notify_on_needs_user", DEFAULT_NOTIFY_ON_NEEDS_USER)))
+        self.auto_git_backup_on_done_var = tk.BooleanVar(value=bool(initial.get("auto_git_backup_on_done", DEFAULT_AUTO_GIT_BACKUP_ON_DONE)))
         self.plan_inline_default = str(initial.get("plan_inline") or "").replace("\r\n", "\n")
         self.context_usage_value_var = tk.StringVar(value="-")
         self.context_usage_var = tk.StringVar(value="")
@@ -1768,6 +1772,7 @@ class ProjectPanel:
             "completion_power_delay_minutes": int(self.completion_power_delay_var.get() or 0),
             "notify_on_plan_done": bool(self.notify_on_plan_done_var.get()),
             "notify_on_needs_user": bool(self.notify_on_needs_user_var.get()),
+            "auto_git_backup_on_done": bool(self.auto_git_backup_on_done_var.get()),
             "plan_inline": self.plan_inline_text.get("1.0", "end").strip().replace("\r\n", "\n"),
         }
 
@@ -2133,7 +2138,10 @@ class ProjectPanel:
         self.notify_on_plan_done_chk.grid(row=row, column=1, sticky="w", **pad)
         self.notify_on_needs_user_chk = ttk.Checkbutton(frm, text="", variable=self.notify_on_needs_user_var, command=self.app._save_settings)
         self.notify_on_needs_user_chk.grid(row=row, column=2, sticky="e", **pad)
-        self._advanced_widgets.extend([self.notify_on_plan_done_chk, self.notify_on_needs_user_chk])
+        row += 1
+        self.auto_git_backup_on_done_chk = ttk.Checkbutton(frm, text="", variable=self.auto_git_backup_on_done_var, command=self.app._save_settings)
+        self.auto_git_backup_on_done_chk.grid(row=row, column=1, columnspan=2, sticky="w", **pad)
+        self._advanced_widgets.extend([self.notify_on_plan_done_chk, self.notify_on_needs_user_chk, self.auto_git_backup_on_done_chk])
 
         row += 2
         self.log_label = ttk.Label(frm, text="")
@@ -2303,6 +2311,7 @@ class ProjectPanel:
         self._refresh_completion_power_action_combo()
         self.notify_on_plan_done_chk.configure(text=self._t("notify_on_plan_done"))
         self.notify_on_needs_user_chk.configure(text=self._t("notify_on_needs_user"))
+        self.auto_git_backup_on_done_chk.configure(text=self._t("auto_git_backup_on_done"))
         self.simple_mode_chk.configure(text=self._t("simple_mode"))
         self.plan_inline_label.configure(text=self._t("plan_inline"))
         self.view_plan_btn.configure(text=self._t("view_plan"))
@@ -2993,6 +3002,9 @@ class ProjectPanel:
                 )
                 _append_gui_log(log_path, f"RUN_WORKER_EXIT: rc={rc}")
                 if rc == 0:
+                    self.state.needs_user = False
+                    if bool(self.auto_git_backup_on_done_var.get()):
+                        self._auto_git_backup(project, log_path)
                     if bool(self.notify_on_plan_done_var.get()):
                         self.app.notify_desktop(self.title(), "项目计划已完成。")
                     self._schedule_completion_power_action(
@@ -3001,6 +3013,7 @@ class ProjectPanel:
                         log_path,
                     )
                 elif rc == 1 and bool(self.notify_on_needs_user_var.get()):
+                    self.state.needs_user = True
                     self.app.notify_desktop(self.title(), "需要用户批准或接管。")
             except BaseException as exc:
                 err = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
@@ -3022,12 +3035,66 @@ class ProjectPanel:
         self.state.running = True
         self.state.paused = False
         self.state.stopping = False
+        self.state.needs_user = False
         self.state.stop_event = threading.Event()
         self.state.pause_event = threading.Event()
         self.state.lock_handle = lock_handle
         self.state.thread = threading.Thread(target=worker, daemon=True)
         self.state.thread.start()
         self._refresh_status()
+
+    def _run_git(self, args: list[str], project: Path, log_path: Path, timeout: int = 120) -> subprocess.CompletedProcess:
+        command = ["git", "-c", "http.sslBackend=schannel", *args]
+        _append_gui_log(log_path, f"AUTO_GIT: {' '.join(command)}")
+        return subprocess.run(
+            command,
+            cwd=str(project),
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def _auto_git_backup(self, project: Path, log_path: Path) -> None:
+        try:
+            if not (project / ".git").exists():
+                _append_gui_log(log_path, "AUTO_GIT_SKIP: project has no .git directory")
+                self.app.notify_desktop(self.title(), "项目完成，但未自动备份：项目没有 Git 仓库。")
+                return
+            remote = self._run_git(["remote"], project, log_path)
+            if remote.returncode != 0 or not remote.stdout.strip():
+                _append_gui_log(log_path, f"AUTO_GIT_SKIP: no remote stdout={remote.stdout!r} stderr={remote.stderr!r}")
+                self.app.notify_desktop(self.title(), "项目完成，但未自动备份：没有 Git 远程仓库。")
+                return
+            status = self._run_git(["status", "--porcelain"], project, log_path)
+            if status.returncode != 0:
+                _append_gui_log(log_path, f"AUTO_GIT_STATUS_FAILED: {status.stderr or status.stdout}")
+                self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git 状态检查失败。")
+                return
+            if status.stdout.strip():
+                add = self._run_git(["add", "-A"], project, log_path)
+                if add.returncode != 0:
+                    _append_gui_log(log_path, f"AUTO_GIT_ADD_FAILED: {add.stderr or add.stdout}")
+                    self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git add 失败。")
+                    return
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                commit = self._run_git(["commit", "-m", f"LongRunner backup {stamp}"], project, log_path)
+                if commit.returncode != 0:
+                    _append_gui_log(log_path, f"AUTO_GIT_COMMIT_FAILED: {commit.stderr or commit.stdout}")
+                    self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git commit 失败。")
+                    return
+            else:
+                _append_gui_log(log_path, "AUTO_GIT_NO_CHANGES: pushing current branch only")
+            push = self._run_git(["push", "-u", "origin", "HEAD"], project, log_path, timeout=180)
+            if push.returncode != 0:
+                _append_gui_log(log_path, f"AUTO_GIT_PUSH_FAILED: {push.stderr or push.stdout}")
+                self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git push 失败。")
+                return
+            _append_gui_log(log_path, "AUTO_GIT_DONE: committed and pushed")
+            self.app.notify_desktop(self.title(), "项目完成，已自动提交并推送到私有仓库。")
+        except Exception as exc:
+            _append_gui_log(log_path, f"AUTO_GIT_CRASH: {exc}")
+            self.app.notify_desktop(self.title(), "项目完成，但自动备份异常。")
 
     def _schedule_completion_power_action(self, action: str, delay_minutes: int, log_path: Path) -> None:
         action = _normalize_completion_power_action(action)
@@ -3081,6 +3148,7 @@ class ProjectPanel:
             return
         self.state.pause_event.set()
         self.state.paused = True
+        self.state.needs_user = True
         self._refresh_status()
 
     def _resume_run(self) -> None:
@@ -3090,6 +3158,7 @@ class ProjectPanel:
         if self.state.pause_event is not None:
             self.state.pause_event.clear()
         self.state.paused = False
+        self.state.needs_user = False
         self._refresh_status()
 
     def _help_content(self) -> tuple[str, str]:
@@ -3220,6 +3289,7 @@ class ProjectPanel:
         self.network_access_combo.configure(state=("disabled" if self.state.running else "readonly"))
         self.completion_power_action_combo.configure(state=("disabled" if self.state.running else "readonly"))
         self.completion_power_delay_spin.configure(state=("disabled" if self.state.running else "normal"))
+        self.auto_git_backup_on_done_chk.configure(state=("disabled" if self.state.running else "normal"))
         if self.state.stopping:
             text = self._t("stopping")
         elif self.state.paused:
@@ -3263,8 +3333,9 @@ class LongRunnerApp:
             server = MobileControlServer(self)
             server.start()
             self.mobile_server = server
-            self.mobile_url_raw = server.url
-            self.mobile_url_var.set(f"手机控制：{server.url}")
+            urls = getattr(server, "urls", [server.url])
+            self.mobile_url_raw = urls[0] if urls else server.url
+            self.mobile_url_var.set("手机控制：" + "  |  ".join(urls))
         except Exception as exc:
             self.mobile_url_raw = ""
             self.mobile_url_var.set(f"Mobile unavailable: {exc}")
@@ -3462,7 +3533,7 @@ class LongRunnerApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(url)
-        self.mobile_copy_status_var.set("已复制手机控制链接")
+        self.mobile_copy_status_var.set("已复制手机控制链接；打不开时请尝试状态栏里的其他地址")
         self.root.after(2500, lambda: self.mobile_copy_status_var.set(""))
 
     def hide_to_tray(self) -> None:
@@ -3524,6 +3595,9 @@ class LongRunnerApp:
                 elif panel.state.running:
                     status = "running"
                     status_label = self._t("status_running")
+                elif panel.state.needs_user:
+                    status = "paused"
+                    status_label = "需要用户处理"
                 conversation_tail = panel._render_conversation_file(panel._conversation_path())
                 if len(conversation_tail) > 6000:
                     conversation_tail = "...\n" + conversation_tail[-6000:]
@@ -3536,6 +3610,7 @@ class LongRunnerApp:
                         "running": bool(panel.state.running),
                         "paused": bool(panel.state.paused),
                         "stopping": bool(panel.state.stopping),
+                        "needs_user": bool(panel.state.needs_user or panel.state.paused),
                         "status": status,
                         "status_label": status_label,
                         "context_usage": panel.context_usage_value_var.get().strip(),
@@ -3556,9 +3631,14 @@ class LongRunnerApp:
             elif action == "pause":
                 panel.request_pause_takeover()
             elif action == "resume":
-                panel.request_resume_run()
+                if panel.state.running:
+                    panel.request_resume_run()
+                elif panel.state.needs_user:
+                    panel.state.needs_user = False
+                    panel._run()
             elif action == "stop":
                 panel.request_stop(show_message=False)
+                panel.state.needs_user = False
             else:
                 raise ValueError("bad action")
             return {"ok": True}
@@ -3589,6 +3669,7 @@ class LongRunnerApp:
                     "completion_power_delay_minutes": DEFAULT_COMPLETION_POWER_DELAY_MINUTES,
                     "notify_on_plan_done": DEFAULT_NOTIFY_ON_PLAN_DONE,
                     "notify_on_needs_user": DEFAULT_NOTIFY_ON_NEEDS_USER,
+                    "auto_git_backup_on_done": DEFAULT_AUTO_GIT_BACKUP_ON_DONE,
                     "plan_inline": "",
                 }
             ]
@@ -3616,6 +3697,8 @@ class LongRunnerApp:
                     proj["notify_on_plan_done"] = DEFAULT_NOTIFY_ON_PLAN_DONE
                 if "notify_on_needs_user" not in proj:
                     proj["notify_on_needs_user"] = DEFAULT_NOTIFY_ON_NEEDS_USER
+                if "auto_git_backup_on_done" not in proj:
+                    proj["auto_git_backup_on_done"] = DEFAULT_AUTO_GIT_BACKUP_ON_DONE
 
         for proj in projects:
             self._add_project(initial=proj, save=False)
@@ -3642,6 +3725,7 @@ class LongRunnerApp:
             "completion_power_delay_minutes": DEFAULT_COMPLETION_POWER_DELAY_MINUTES,
             "notify_on_plan_done": DEFAULT_NOTIFY_ON_PLAN_DONE,
             "notify_on_needs_user": DEFAULT_NOTIFY_ON_NEEDS_USER,
+            "auto_git_backup_on_done": DEFAULT_AUTO_GIT_BACKUP_ON_DONE,
             "plan_inline": "",
         }
         panel = ProjectPanel(self, self.notebook, proj)
