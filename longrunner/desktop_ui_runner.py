@@ -414,6 +414,10 @@ def _safe_read_plan_text(path: Path) -> str:
 
 def _ui_error_category(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, PermissionError) or (
+        "permission denied" in text and any(term in text for term in ("run.log", ".log", "conversation.md"))
+    ):
+        return "日志写入失败"
     if isinstance(exc, PlanReadError) or any(term in text for term in ("plan", "decode", "unicode", "utf-8")):
         return "读取计划失败"
     if isinstance(exc, DesktopUiError):

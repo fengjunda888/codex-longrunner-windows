@@ -68,6 +68,10 @@ def _is_transient_runner_error(exc: BaseException) -> bool:
 
 def _runner_error_category(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, PermissionError) or (
+        "permission denied" in text and any(term in text for term in ("run.log", ".log", "conversation.md"))
+    ):
+        return "日志写入失败"
     if "429" in text or "rate limit" in text:
         return "API 429"
     if "524" in text:
@@ -112,8 +116,24 @@ def _now_ts() -> str:
 
 
 def _write_log(log_path: Path, msg: str) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.open("a", encoding="utf-8").write(f"[{_now_ts()}] {msg}\n")
+    line = f"[{_now_ts()}] {msg}\n"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
+    for _attempt in range(3):
+        try:
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            return
+        except (PermissionError, OSError):
+            threading.Event().wait(0.05)
+    try:
+        fallback_path = log_path.with_name(f"{log_path.stem}.fallback.log")
+        with fallback_path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:
+        pass
 
 
 def _conversation_path(log_path: Path) -> Path:
@@ -125,25 +145,37 @@ def _conversation_path(log_path: Path) -> Path:
 
 def _write_conversation_event(log_path: Path, event: str, text: str = "", **meta: object) -> None:
     path = _conversation_path(log_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "ts": _now_ts(),
         "event": event,
         "text": text or "",
         **meta,
     }
-    with path.open("a", encoding="utf-8") as handle:
-        if path.suffix.lower() == ".md":
-            handle.write(f"<!-- LONGRUNNER_EVENT {json.dumps(payload, ensure_ascii=False)} -->\n")
-            title = {"prompt": "LongRunner", "assistant": "Codex", "status": "Status", "thread": "Thread", "context": "Context"}.get(event, event or "Event")
-            marker = str(meta.get("marker") or "").strip()
-            if marker:
-                title += f" [{marker}]"
-            handle.write(f"\n## {title}\n\n")
-            if text:
-                handle.write(str(text).rstrip() + "\n\n")
-        else:
-            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        _write_log(log_path, f"CONVERSATION_EVENT_WRITE_SKIPPED: mkdir failed path={path} err={exc}")
+        return
+    for attempt in range(3):
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                if path.suffix.lower() == ".md":
+                    handle.write(f"<!-- LONGRUNNER_EVENT {json.dumps(payload, ensure_ascii=False)} -->\n")
+                    title = {"prompt": "LongRunner", "assistant": "Codex", "status": "Status", "thread": "Thread", "context": "Context"}.get(event, event or "Event")
+                    marker = str(meta.get("marker") or "").strip()
+                    if marker:
+                        title += f" [{marker}]"
+                    handle.write(f"\n## {title}\n\n")
+                    if text:
+                        handle.write(str(text).rstrip() + "\n\n")
+                else:
+                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            return
+        except (PermissionError, OSError) as exc:
+            if attempt >= 2:
+                _write_log(log_path, f"CONVERSATION_EVENT_WRITE_SKIPPED: path={path} err={exc}")
+                return
+            threading.Event().wait(0.05)
 
 
 def _read_text(path: Path) -> str:
@@ -950,6 +982,8 @@ class _AppServerConnection:
         self.queue: "queue.Queue[dict]" = queue.Queue()
         self.stash: list[dict] = []
         self.stderr_tail: list[str] = []
+        self._stderr_last_log_at = 0.0
+        self._stderr_suppressed_count = 0
         self.next_id = 1
         self.thread_usage: dict[str, ThreadContextUsage] = {}
         self.thread_rollout_paths: dict[str, Path] = {}
@@ -1086,7 +1120,22 @@ class _AppServerConnection:
             if line:
                 self.stderr_tail.append(line)
                 self.stderr_tail = self.stderr_tail[-20:]
-                _write_log(self.log_path, f"APPSERVER_STDERR: {line}")
+                lowered = line.lower()
+                important = any(term in lowered for term in ("error", "fatal", "panic", "failed", "permission denied", "traceback"))
+                now = time.monotonic()
+                if important:
+                    if self._stderr_suppressed_count:
+                        _write_log(self.log_path, f"APPSERVER_STDERR_SUPPRESSED: count={self._stderr_suppressed_count}")
+                        self._stderr_suppressed_count = 0
+                    _write_log(self.log_path, f"APPSERVER_STDERR: {line}")
+                    self._stderr_last_log_at = now
+                elif now - self._stderr_last_log_at >= 10.0:
+                    suffix = f" suppressed={self._stderr_suppressed_count}" if self._stderr_suppressed_count else ""
+                    _write_log(self.log_path, f"APPSERVER_STDERR_SAMPLE: {line}{suffix}")
+                    self._stderr_suppressed_count = 0
+                    self._stderr_last_log_at = now
+                else:
+                    self._stderr_suppressed_count += 1
 
     def _send(self, payload: dict) -> None:
         if self.proc is None or self.proc.stdin is None:

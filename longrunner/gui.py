@@ -25,7 +25,7 @@ from longrunner.mobile_server import MobileControlServer
 LRESULT = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
 HCURSOR = getattr(wintypes, "HCURSOR", wintypes.HANDLE)
 
-APP_VERSION = "0.6.67"
+APP_VERSION = "0.6.69"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -121,6 +121,10 @@ def _read_text_best_effort(path: Path) -> str:
 
 def _error_category(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, PermissionError) or (
+        "permission denied" in text and any(term in text for term in ("run.log", ".log", "conversation.md"))
+    ):
+        return "日志写入失败"
     if isinstance(exc, PlanReadError) or any(term in text for term in ("read plan", "failed to read plan", "decode", "unicode", "utf-8", "missing plan")):
         return "读取计划失败"
     if isinstance(exc, ThreadUnavailableError):
@@ -853,6 +857,7 @@ class RunnerState:
     paused: bool = False
     stopping: bool = False
     needs_user: bool = False
+    last_status: str = ""
     thread: threading.Thread | None = None
     stop_event: threading.Event | None = None
     pause_event: threading.Event | None = None
@@ -3090,6 +3095,7 @@ class ProjectPanel:
                     )
                 _append_gui_log(log_path, f"RUN_WORKER_EXIT: rc={rc}")
                 if rc == 0:
+                    self.state.last_status = "计划已完成。"
                     duration_text = _format_duration(time.time() - started_at)
                     _append_gui_log(log_path, f"PLAN_COMPLETED_DURATION: {duration_text}")
                     try:
@@ -3105,10 +3111,19 @@ class ProjectPanel:
                         self.app.notify_desktop(self.title(), "项目计划已完成。")
                 elif rc == 1 and bool(self.notify_on_needs_user_var.get()):
                     self.state.needs_user = True
+                    self.state.last_status = "已暂停：需要用户处理或项目边界阻塞。"
                     self.app.notify_desktop(self.title(), "需要用户批准或接管。")
+                elif rc == 1:
+                    self.state.needs_user = True
+                    self.state.last_status = "已暂停：需要用户处理或项目边界阻塞。"
+                elif rc == 4:
+                    self.state.last_status = "已停止。"
+                else:
+                    self.state.last_status = f"已停止：返回码 {rc}。"
             except BaseException as exc:
                 err = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
                 category = _error_category(exc)
+                self.state.last_status = f"异常停止：{category}。"
                 _append_gui_log(log_path, f"RUN_WORKER_CRASH[{category}]: {err}")
                 err_text = str(exc).strip() or exc.__class__.__name__
                 self.app.root.after(
@@ -3133,6 +3148,7 @@ class ProjectPanel:
         self.state.paused = False
         self.state.stopping = False
         self.state.needs_user = False
+        self.state.last_status = "运行中。"
         self.state.stop_event = threading.Event()
         self.state.pause_event = threading.Event()
         self.state.lock_handle = lock_handle
@@ -3205,6 +3221,7 @@ class ProjectPanel:
             self.state.pause_event.clear()
         self.state.paused = False
         self.state.stopping = True
+        self.state.last_status = "正在停止。"
         self._refresh_status()
         if show_message:
             messagebox.showinfo(self._t("stop_title"), self._t("stop_message"))
@@ -3218,6 +3235,7 @@ class ProjectPanel:
         self.state.pause_event.set()
         self.state.paused = True
         self.state.needs_user = True
+        self.state.last_status = "已手动暂停。"
         self._refresh_status()
 
     def _resume_run(self) -> None:
@@ -3228,6 +3246,7 @@ class ProjectPanel:
             self.state.pause_event.clear()
         self.state.paused = False
         self.state.needs_user = False
+        self.state.last_status = "继续运行。"
         self._refresh_status()
 
     def _help_content(self) -> tuple[str, str]:
@@ -3322,8 +3341,12 @@ class ProjectPanel:
             text = self._t("stopping")
         elif self.state.paused:
             text = self._t("paused")
+        elif self.state.needs_user:
+            text = self.state.last_status or self._t("paused")
         else:
             text = self._t("running") if self.state.running else self._t("idle")
+            if not self.state.running and self.state.last_status:
+                text = self.state.last_status
         self.status_lbl.configure(text=text)
 
 
@@ -3873,6 +3896,7 @@ class LongRunnerApp:
                     "needs_user": bool(panel.state.needs_user or panel.state.paused),
                     "status": status,
                     "status_label": status_label,
+                    "last_status": panel.state.last_status,
                     "context_usage": panel.context_usage_value_var.get().strip(),
                     "conversation_tail": "",
                     "has_detail": bool(panel._conversation_file_text_cache or panel._conversation_widget_text_cache),
@@ -3895,7 +3919,8 @@ class LongRunnerApp:
                 "index": index,
                 "title": panel.title(),
                 "conversation_tail": text,
-                "context_usage": panel.context_usage_value_var.get().strip(),
+                    "last_status": panel.state.last_status,
+                    "context_usage": panel.context_usage_value_var.get().strip(),
             }
 
         return self._run_on_ui_thread(collect)  # type: ignore[return-value]
