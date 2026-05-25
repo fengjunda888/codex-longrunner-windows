@@ -53,6 +53,15 @@ MOBILE_DETAIL_LIMIT_CHARS = 3000
 UI_TASK_BUDGET_MS = 16.0
 PROJECT_LOAD_BATCH_MS = 90
 
+UI_BG = "#eceff4"
+UI_PANEL = "#f7f8fb"
+UI_CARD = "#ffffff"
+UI_BORDER = "#d9dee8"
+UI_FG_TEXT = "#1f2937"
+UI_MUTED = "#667085"
+UI_ACCENT = "#3b82f6"
+UI_ACCENT_SOFT = "#dbeafe"
+
 LANGUAGE_VALUES = ("zh", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "pt", "ru")
 LANGUAGE_LABELS = {
     "zh": "中文(简体)",
@@ -97,11 +106,11 @@ FALLBACK_UI_TEXT = {
 def _configure_text_widget(widget: tk.Text) -> None:
     try:
         widget.configure(
-            background="#ffffff",
-            foreground="#111827",
-            insertbackground="#111827",
-            selectbackground="#bfdbfe",
-            selectforeground="#111827",
+            background=UI_CARD,
+            foreground=UI_FG_TEXT,
+            insertbackground=UI_FG_TEXT,
+            selectbackground=UI_ACCENT_SOFT,
+            selectforeground=UI_FG_TEXT,
             relief="solid",
             borderwidth=1,
         )
@@ -1701,10 +1710,29 @@ class ProjectPanel:
         self._mobile_snapshot_file_cache.clear()
 
     def _schedule_mobile_snapshot_refresh(self) -> None:
-        try:
-            self._refresh_mobile_snapshot_summary()
-        except Exception:
-            pass
+        with self._mobile_snapshot_thread_lock:
+            self._mobile_snapshot_refresh_requested = True
+            if self._mobile_snapshot_refresh_pending:
+                return
+            self._mobile_snapshot_refresh_pending = True
+
+        def worker() -> None:
+            while True:
+                with self._mobile_snapshot_thread_lock:
+                    if not self._mobile_snapshot_refresh_requested:
+                        self._mobile_snapshot_refresh_pending = False
+                        return
+                    self._mobile_snapshot_refresh_requested = False
+                try:
+                    self.root.after(0, self._refresh_mobile_snapshot_summary)
+                except Exception:
+                    with self._mobile_snapshot_thread_lock:
+                        self._mobile_snapshot_refresh_pending = False
+                    return
+                # Coalesce bursty refresh requests from multiple UI events.
+                threading.Event().wait(0.15)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_mobile_snapshot_summary(self) -> None:
         start = time.perf_counter()
@@ -2919,6 +2947,7 @@ class ProjectPanel:
 
     def _schedule_conversation_poll(self) -> None:
         def tick() -> None:
+            running_panels = self.app._running_panels()
             try:
                 if self.app.is_ready_for_polling() and self.app.is_panel_visible(self):
                     self._refresh_conversation_meta()
@@ -2934,6 +2963,8 @@ class ProjectPanel:
             panel_count = max(1, len(getattr(self.app, "panels", []) or [self]))
             scale = 1.0 + max(0, panel_count - 1) * 0.25
             delay = int(CONVERSATION_POLL_MS * scale)
+            if not running_panels:
+                delay *= 4
             if not self.state.running:
                 delay *= 2
             # If LongRunner is not in foreground and this panel is idle, keep CPU/IO extremely low.
@@ -3563,22 +3594,39 @@ class LongRunnerApp:
     def _configure_stable_theme(self) -> None:
         """Use explicit light colors to avoid native ttk black repaint flashes on restore."""
         try:
-            self.root.configure(background="#f3f4f6")
+            self.root.configure(background=UI_BG)
             style = ttk.Style(self.root)
             if "clam" in style.theme_names():
                 style.theme_use("clam")
-            style.configure(".", background="#f3f4f6", foreground="#111827", fieldbackground="#ffffff")
-            style.configure("TFrame", background="#f3f4f6")
-            style.configure("TLabel", background="#f3f4f6", foreground="#111827")
-            style.configure("TButton", background="#ffffff", foreground="#111827", padding=(8, 4))
-            style.map("TButton", background=[("active", "#e5e7eb"), ("disabled", "#f3f4f6")])
-            style.configure("TCheckbutton", background="#f3f4f6", foreground="#111827")
-            style.configure("TEntry", fieldbackground="#ffffff", foreground="#111827")
-            style.configure("TCombobox", fieldbackground="#ffffff", foreground="#111827", background="#ffffff")
-            style.configure("TSpinbox", fieldbackground="#ffffff", foreground="#111827", background="#ffffff")
-            style.configure("TNotebook", background="#f3f4f6", borderwidth=0)
-            style.configure("TNotebook.Tab", background="#e5e7eb", foreground="#111827", padding=(10, 4))
-            style.map("TNotebook.Tab", background=[("selected", "#ffffff"), ("active", "#f9fafb")])
+            style.configure(".", background=UI_BG, foreground=UI_FG_TEXT, fieldbackground=UI_CARD)
+            style.configure("TFrame", background=UI_BG)
+            style.configure("TopBar.TFrame", background=UI_PANEL, relief="flat")
+            style.configure("BottomBar.TFrame", background=UI_PANEL, relief="flat")
+            style.configure("TLabel", background=UI_BG, foreground=UI_FG_TEXT)
+            style.configure("Muted.TLabel", background=UI_BG, foreground=UI_MUTED)
+            style.configure("TButton", background=UI_CARD, foreground=UI_FG_TEXT, padding=(10, 6), borderwidth=1, relief="solid")
+            style.map(
+                "TButton",
+                background=[("active", "#f1f5f9"), ("disabled", UI_PANEL)],
+                foreground=[("disabled", "#98a2b3")],
+            )
+            style.configure("Accent.TButton", background=UI_ACCENT, foreground="#ffffff", padding=(10, 6), borderwidth=1, relief="solid")
+            style.map(
+                "Accent.TButton",
+                background=[("active", "#2563eb"), ("disabled", "#93c5fd")],
+                foreground=[("disabled", "#e5e7eb")],
+            )
+            style.configure("TCheckbutton", background=UI_BG, foreground=UI_FG_TEXT)
+            style.configure("TEntry", fieldbackground=UI_CARD, foreground=UI_FG_TEXT, bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER)
+            style.configure("TCombobox", fieldbackground=UI_CARD, foreground=UI_FG_TEXT, background=UI_CARD, bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER)
+            style.configure("TSpinbox", fieldbackground=UI_CARD, foreground=UI_FG_TEXT, background=UI_CARD, bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER)
+            style.configure("TNotebook", background=UI_BG, borderwidth=0)
+            style.configure("TNotebook.Tab", background=UI_PANEL, foreground=UI_MUTED, padding=(12, 6))
+            style.map(
+                "TNotebook.Tab",
+                background=[("selected", UI_CARD), ("active", "#eef2ff")],
+                foreground=[("selected", UI_FG_TEXT), ("active", UI_FG_TEXT)],
+            )
         except Exception:
             pass
 
@@ -3587,10 +3635,10 @@ class LongRunnerApp:
         self.root.bind("<Map>", self._on_window_mapped, add="+")
         self.root.bind("<Unmap>", self._on_window_unmapped, add="+")
 
-        top = ttk.Frame(self.root)
-        top.pack(fill="x")
+        top = ttk.Frame(self.root, style="TopBar.TFrame")
+        top.pack(fill="x", padx=14, pady=(12, 8))
 
-        self.version_label = ttk.Label(top, text=f"v{APP_VERSION}", foreground="#666")
+        self.version_label = ttk.Label(top, text=f"v{APP_VERSION}", style="Muted.TLabel")
         self.version_label.pack(side="left", padx=(10, 4), pady=6)
 
         self.language_label = ttk.Label(top, text="")
@@ -3619,11 +3667,11 @@ class LongRunnerApp:
         self.save_settings_btn.pack(side="right", padx=(6, 0), pady=6)
         self.mobile_btn = ttk.Button(top, text="", command=self._copy_mobile_url, width=12)
         self.mobile_btn.pack(side="right", padx=(6, 0), pady=6)
-        self.refresh_all_btn = ttk.Button(top, text="", command=self._refresh_all_panels, width=12)
+        self.refresh_all_btn = ttk.Button(top, text="", command=self._refresh_all_panels, width=12, style="Accent.TButton")
         self.refresh_all_btn.pack(side="right", padx=(6, 0), pady=6)
 
-        global_power = ttk.Frame(self.root)
-        global_power.pack(fill="x")
+        global_power = ttk.Frame(self.root, style="TopBar.TFrame")
+        global_power.pack(fill="x", padx=14, pady=(0, 8))
         gp_pad = {"padx": 10, "pady": (0, 6)}
         self.global_completion_power_action_label = ttk.Label(global_power, text="")
         self.global_completion_power_action_label.pack(side="left", **gp_pad)
@@ -3638,13 +3686,13 @@ class LongRunnerApp:
         self.global_completion_power_delay_spin.bind("<Return>", lambda _event: self.mark_settings_dirty())
 
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True)
+        self.notebook.pack(fill="both", expand=True, padx=14, pady=(0, 8))
         self.notebook.bind("<<NotebookTabChanged>>", lambda _event: self._refresh_selected_panel_light())
 
         # Bottom status bar: show which LongRunner processes/panels are running.
-        bottom = ttk.Frame(self.root)
-        bottom.pack(fill="x")
-        self.mobile_status_label = ttk.Label(bottom, textvariable=self.mobile_url_var, foreground="#1d4ed8", anchor="w")
+        bottom = ttk.Frame(self.root, style="BottomBar.TFrame")
+        bottom.pack(fill="x", padx=14, pady=(0, 10))
+        self.mobile_status_label = ttk.Label(bottom, textvariable=self.mobile_url_var, foreground=UI_ACCENT, anchor="w")
         self.mobile_status_label.pack(fill="x", padx=10, pady=(0, 2))
         self.mobile_status_label.configure(cursor="hand2")
         self.mobile_status_label.bind("<Button-1>", lambda _event: self._copy_mobile_url())
@@ -3652,7 +3700,7 @@ class LongRunnerApp:
         self.mobile_copy_status_label.pack(fill="x", padx=10, pady=(0, 2))
         self.settings_status_label = ttk.Label(bottom, textvariable=self._settings_status_var, foreground="#b45309", anchor="w")
         self.settings_status_label.pack(fill="x", padx=10, pady=(0, 2))
-        self.proc_status_label = ttk.Label(bottom, textvariable=self.proc_status_var, foreground="#444", anchor="w")
+        self.proc_status_label = ttk.Label(bottom, textvariable=self.proc_status_var, style="Muted.TLabel", anchor="w")
         self.proc_status_label.pack(fill="x", padx=10, pady=(0, 8))
 
         self.root.geometry("1180x800")
@@ -3787,7 +3835,7 @@ class LongRunnerApp:
                 panel._lazy_dirty = True
         except Exception:
             pass
-        self._selected_panel_refresh_after_id = self.root.after(220, refresh)
+        self._selected_panel_refresh_after_id = self.root.after(420, refresh)
 
     def _global_completion_power_action_label(self, action: str) -> str:
         labels = COMPLETION_POWER_ACTION_LABELS[_normalize_completion_power_action(action)]
@@ -3873,7 +3921,12 @@ class LongRunnerApp:
 
     def mobile_snapshot(self) -> dict:
         if self._mobile_snapshot_cache:
+            # Keep HTTP path read-only and avoid synchronous recompute from API polling.
+            if self._mobile_snapshot_dirty:
+                self._schedule_mobile_snapshot_refresh()
             return dict(self._mobile_snapshot_cache)
+        if self._mobile_snapshot_dirty:
+            self._schedule_mobile_snapshot_refresh()
         return {"projects": [], "running_count": 0}
 
     def _refresh_mobile_snapshot_summary(self) -> None:
@@ -4146,8 +4199,9 @@ class LongRunnerApp:
         self.resume_all_btn.configure(state=("normal" if any_paused else "disabled"))
         self.stop_all_btn.configure(state=("normal" if any_running else "disabled"))
         self.process_manager_btn.configure(state=("normal" if any_running else "disabled"))
+        # Mark snapshot dirty and refresh lazily in background to avoid blocking Tk thread.
         self._mobile_snapshot_dirty = True
-        self._refresh_mobile_snapshot_summary()
+        self._schedule_mobile_snapshot_refresh()
 
     def _show_process_manager(self) -> None:
         running = self._running_panels()
@@ -4192,7 +4246,7 @@ class LongRunnerApp:
                 running = self._running_panels()
                 if self.is_ready_for_polling() and running:
                     self._refresh_process_status_async()
-                if self.is_ready_for_polling():
+                if self.is_ready_for_polling() and (running or self.is_window_foreground()):
                     self._refresh_global_process_controls()
             except Exception:
                 # Never let UI break because status polling failed.
@@ -4207,6 +4261,12 @@ class LongRunnerApp:
         self.root.after(1200, tick)
 
     def _refresh_process_status_async(self) -> None:
+        if not self._running_panels():
+            # Avoid tasklist calls when nothing is running; keep cached summary text.
+            self._process_status_cache = self._t("process_status", panels="-", pids="-")
+            self.proc_status_var.set(self._process_status_cache)
+            self._process_status_cache_at = time.monotonic()
+            return
         if self._process_status_refresh_pending:
             return
         self._process_status_refresh_pending = True
