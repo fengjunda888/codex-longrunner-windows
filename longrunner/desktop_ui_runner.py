@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import ctypes
 import datetime as _dt
@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -14,10 +15,13 @@ from typing import Optional
 from longrunner.appserver_runner import (
     _append_local_project_summary,
     _append_plan_blocked,
+    _defer_plan_item,
     _append_plan_reopen_items,
     _build_continue_prompt,
     _build_completion_summary_prompt,
     _build_final_audit_prompt,
+    _build_outside_scope_continue_prompt,
+    _build_plan_only_recovery_prompt,
     _build_next_step_prompt,
     _build_step_prompt,
     _build_continue_prompt_policy,
@@ -29,11 +33,19 @@ from longrunner.appserver_runner import (
     _ensure_plan_path,
     _extract_completion_marker,
     _is_non_action_echo,
+    _outside_pending_reason,
+    _outside_write_completed,
+    _build_outside_scope_block_reason,
+    _is_plan_only_completion,
+    _normalize_outside_scope_conflict,
     _extract_reopen_items,
     _event_is_set,
     _find_codex_app_server_exe,
     _find_next_plan_item,
     _fmt_session_title,
+    _format_project_time_session_name,
+    _normalize_session_name_mode,
+    _interruptible_wait,
     _is_transient_runner_error,
     _mark_plan_done,
     _read_text,
@@ -42,6 +54,7 @@ from longrunner.appserver_runner import (
     _write_text,
     _write_conversation_event,
     _wait_if_paused,
+    PlanReadError,
 )
 
 
@@ -68,6 +81,10 @@ user32.SetClipboardData.restype = ctypes.c_void_p
 
 class DesktopUiError(RuntimeError):
     pass
+
+
+def _ui_wait(seconds: float) -> None:
+    threading.Event().wait(max(0.0, float(seconds or 0.0)))
 
 
 def _now_ts() -> str:
@@ -125,12 +142,12 @@ def _focus_codex_window(log_path: Path) -> None:
         hwnd = _find_codex_window()
         if hwnd:
             break
-        time.sleep(0.5)
+        _ui_wait(0.5)
     if not hwnd:
         raise DesktopUiError("Cannot find a visible Codex Desktop window")
     user32.ShowWindow(hwnd, SW_RESTORE)
     user32.SetForegroundWindow(hwnd)
-    time.sleep(0.7)
+    _ui_wait(0.7)
     _write_log(log_path, f"UI_FOCUS_WINDOW: hwnd={hwnd}")
 
 
@@ -159,29 +176,29 @@ def _set_clipboard_text(text: str) -> None:
 
 def _press_key(vk: int) -> None:
     user32.keybd_event(vk, 0, 0, 0)
-    time.sleep(0.03)
+    _ui_wait(0.03)
     user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
 
 
 def _press_combo(*keys: int) -> None:
     for vk in keys:
         user32.keybd_event(vk, 0, 0, 0)
-        time.sleep(0.03)
+        _ui_wait(0.03)
     for vk in reversed(keys):
         user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-        time.sleep(0.03)
+        _ui_wait(0.03)
 
 
 def _new_thread_via_ui(log_path: Path) -> None:
     _press_combo(VK_CONTROL, VK_N)
-    time.sleep(1.2)
+    _ui_wait(1.2)
     _write_log(log_path, "UI_NEW_THREAD_KEYS: Ctrl+N")
 
 
 def _send_prompt_via_ui(prompt: str, log_path: Path) -> None:
     _set_clipboard_text(prompt)
     _press_combo(VK_CONTROL, VK_V)
-    time.sleep(0.4)
+    _ui_wait(0.4)
     _press_key(VK_RETURN)
     _write_log(log_path, f"UI_PROMPT_SENT: chars={len(prompt)}")
 
@@ -305,7 +322,8 @@ def _wait_for_ui_turn(
         if saw_output and time.time() - last_activity_at >= stable_seconds:
             _write_log(log_path, f"UI_TURN_STABLE_DONE: chars={len(text)} stableSeconds={stable_seconds}")
             return text
-        time.sleep(1.0)
+        if _interruptible_wait(1.0, pause_event, stop_event, log_path):
+            raise DesktopUiError("Stop requested while waiting for Codex Desktop UI turn")
 
     raise TimeoutError("Timed out waiting for Codex Desktop UI turn completion")
 
@@ -379,11 +397,45 @@ def _send_and_wait(
             if not (isinstance(exc, DesktopUiError) or _is_transient_runner_error(exc)):
                 raise
             attempt += 1
-            _write_log(log_path, f"UI_TRANSIENT_RETRY: attempt={attempt} error={exc}")
+            _write_log(log_path, f"UI_TRANSIENT_RETRY[{_ui_error_category(exc)}]: attempt={attempt} error={exc}")
             if not _sleep_for_reconnect(log_path, pause_event, stop_event, "desktop_ui", attempt):
                 raise
             _open_codex_desktop(project_root, log_path)
-            time.sleep(3.0)
+            if _interruptible_wait(3.0, pause_event, stop_event, log_path):
+                raise DesktopUiError("Stop requested during Codex Desktop reconnect wait")
+
+
+def _safe_read_plan_text(path: Path) -> str:
+    try:
+        return _read_text(path)
+    except Exception as exc:
+        raise PlanReadError(f"Failed to read plan file {path}: {exc}") from exc
+
+
+def _ui_error_category(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, PlanReadError) or any(term in text for term in ("plan", "decode", "unicode", "utf-8")):
+        return "读取计划失败"
+    if isinstance(exc, DesktopUiError):
+        return "UI 线程异常"
+    if "429" in text or "rate limit" in text:
+        return "API 429"
+    if "524" in text:
+        return "API 524"
+    if any(term in text for term in ("network", "connection", "connect", "reconnect", "timeout", "timed out")):
+        return "网络断开"
+    return "运行异常"
+
+
+def _session_title_for_mode(
+    base_name: str,
+    number: int,
+    session_name_mode: str,
+    project_root: Path,
+) -> str:
+    if _normalize_session_name_mode(session_name_mode) == "project_time":
+        return _format_project_time_session_name(str(project_root))
+    return _fmt_session_title(base_name, number)
 
 
 def run_ui_loop(
@@ -397,12 +449,15 @@ def run_ui_loop(
     pause_event: "object | None" = None,
     session_base_name: str = "",
     session_start_number: int = 1,
+    session_name_mode: str = "manual",
     preflight_summary: bool = True,
     model: str = "",
     effort: str = "medium",
+    fast_mode: bool = False,
     confirm_policy: str = "auto_continue",
     project_scope: str = "outside_readonly",
     network_access: str = "network_disabled",
+    outside_scope_conflict: str = "pause",
     original_plan_path: Path | None = None,
 ) -> int:
     project_root = project_root.resolve()
@@ -415,6 +470,7 @@ def run_ui_loop(
         original_plan_path = _ensure_plan_path(project_root, original_plan_path)
     if not (session_base_name or "").strip():
         session_base_name = project_root.name
+    session_name_mode = _normalize_session_name_mode(session_name_mode)
 
     agents_path = project_root / "AGENTS.md"
     if not agents_path.exists():
@@ -431,16 +487,20 @@ def run_ui_loop(
     confirm_policy = confirm_policy if confirm_policy in {"auto_continue", "pause", "no_interrupt"} else "auto_continue"
     project_scope = project_scope if project_scope in {"outside_readonly", "outside_readwrite", "project_only"} else "outside_readonly"
     network_access = network_access if network_access in {"network_disabled", "network_enabled"} else "network_disabled"
+    outside_scope_conflict = _normalize_outside_scope_conflict(outside_scope_conflict)
     effort = effort if effort in {"low", "medium", "high", "xhigh"} else "medium"
     session_number = int(session_start_number or 1)
     first_prompt_in_thread = True
-    _write_log(log_path, f"UI_START: project={project_root} plan={plan_path} originalPlan={original_plan_path} stopAt={stop_at} model={model or '-'} effort={effort} networkAccess={network_access}")
+    last_rotation_at = 0.0
+    last_rotation_tokens = -1
+    _write_log(log_path, f"UI_START: project={project_root} plan={plan_path} originalPlan={original_plan_path} stopAt={stop_at} model={model or '-'} effort={effort} fastMode={bool(fast_mode)} outsideScopeConflict={outside_scope_conflict} networkAccess={network_access}")
     _open_codex_desktop(project_root, log_path)
-    time.sleep(3.0)
+    if _interruptible_wait(3.0, pause_event, stop_event, log_path):
+        return 4
 
     if preflight_summary:
         _append_local_project_summary(project_root, log_path)
-        title = _fmt_session_title(session_base_name, session_number)
+        title = _session_title_for_mode(session_base_name, session_number, session_name_mode, project_root)
         _write_log(log_path, f"UI_PREFLIGHT_LOCAL_SUMMARY_DONE: title={title}")
         _write_conversation_event(log_path, "thread", f"新对话：{title}", title=title, marker="THREAD_START")
         first_prompt_in_thread = True
@@ -452,7 +512,7 @@ def run_ui_loop(
         if _wait_if_paused(pause_event, stop_event, log_path):
             return 4
 
-        plan_text = _read_text(plan_path)
+        plan_text = _safe_read_plan_text(plan_path)
         step = _find_next_plan_item(plan_text)
         if not step:
             audit_prompt = _build_final_audit_prompt(
@@ -479,7 +539,8 @@ def run_ui_loop(
             _write_text(plan_path, _append_plan_reopen_items(plan_text, reopen_items, audit_out))
             _write_log(log_path, f"UI_FINAL_AUDIT_REOPEN: items={len(reopen_items) or 1}")
             _write_conversation_event(log_path, "status", "最终审计发现未完成问题，已追加回计划继续执行。", marker="PLAN_AUDIT_INCOMPLETE")
-            time.sleep(poll_seconds)
+            if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                return 4
             continue
 
         tokens_used = _latest_tokens_for_project(project_root)
@@ -496,13 +557,15 @@ def run_ui_loop(
                 threshold_pct=threshold_pct,
                 marker="CONTEXT_USAGE",
             )
-        if tokens_used >= stop_at > 0:
+        if tokens_used >= stop_at > 0 and (time.monotonic() - last_rotation_at >= 30.0 or tokens_used != last_rotation_tokens):
             _append_local_project_summary(project_root, log_path)
             session_number += 1
             first_prompt_in_thread = True
-            title = _fmt_session_title(session_base_name, session_number)
+            title = _session_title_for_mode(session_base_name, session_number, session_name_mode, project_root)
             _write_log(log_path, f"UI_ROTATE: context >= threshold; nextTitle={title}")
             _write_conversation_event(log_path, "thread", f"新对话：{title}", title=title, marker="THREAD_ROTATE")
+            last_rotation_at = time.monotonic()
+            last_rotation_tokens = tokens_used
 
         prompt = (
             _build_step_prompt_policy(step, confirm_policy, project_root, project_scope, network_access, plan_path, original_plan_path)
@@ -551,6 +614,49 @@ def run_ui_loop(
             new_thread = False
             _write_log(log_path, f"UI_TURN_DONE: chars={len(out)} continueCount={continue_count}")
 
+            outside_pending_path = _outside_pending_reason(out, project_root)
+            if outside_pending_path:
+                if project_scope == "outside_readwrite":
+                    if not _outside_write_completed(out, project_root):
+                        _write_log(log_path, f"UI_OUTSIDE_SCOPE_CONTINUE: {step} path={outside_pending_path}")
+                        _write_conversation_event(
+                            log_path,
+                            "status",
+                            f"当前项仍依赖项目外真实落地，LongRunner 继续要求修改外部目标并复验：{outside_pending_path}",
+                            step=step,
+                            marker="OUTSIDE_SCOPE_CONTINUE",
+                        )
+                        continue_count += 1
+                        prompt = _build_outside_scope_continue_prompt(step, outside_pending_path, project_scope)
+                        if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                            return 4
+                        continue
+                else:
+                    reason = _build_outside_scope_block_reason(step, outside_pending_path, project_scope)
+                    if outside_scope_conflict == "defer":
+                        _write_log(log_path, f"UI_OUTSIDE_SCOPE_DEFERRED: {step} path={outside_pending_path}")
+                        _write_conversation_event(
+                            log_path,
+                            "status",
+                            f"当前项需要项目外真实修改，已按设置跳过当前项并继续后续计划：{outside_pending_path}",
+                            step=step,
+                            marker="OUTSIDE_SCOPE_DEFER",
+                        )
+                        _write_text(plan_path, _defer_plan_item(plan_text, step, reason))
+                        if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                            return 4
+                        break
+                    _write_log(log_path, f"UI_OUTSIDE_SCOPE_BLOCKED: {step} path={outside_pending_path}")
+                    _write_conversation_event(
+                        log_path,
+                        "status",
+                        f"当前项需要项目外真实修改，按项目边界已暂停：{outside_pending_path}",
+                        step=step,
+                        marker="NEEDS_USER",
+                    )
+                    _write_text(plan_path, _append_plan_blocked(plan_text, step, reason))
+                    return 1
+
             if _is_non_action_echo(out, step):
                 _write_log(log_path, f"UI_NON_ACTION_ECHO: {step}")
                 _write_conversation_event(
@@ -582,17 +688,33 @@ def run_ui_loop(
                         plan_path,
                         original_plan_path,
                     )
-                    time.sleep(poll_seconds)
+                    if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                        return 4
                     continue
                 _write_log(log_path, f"UI_BLOCKED: {step}")
                 _write_conversation_event(log_path, "status", f"需要人工确认：{step}", step=step, marker="NEEDS_USER")
                 _write_text(plan_path, _append_plan_blocked(plan_text, step, "needs user confirmation"))
                 return 1
             if marker == "STEP_DONE":
+                if _is_plan_only_completion(out, step):
+                    _write_log(log_path, f"UI_PLAN_ONLY_STEP_DONE_IGNORED: {step}")
+                    _write_conversation_event(
+                        log_path,
+                        "status",
+                        f"Codex 只整理了计划或清单，不算完成当前项；LongRunner 继续要求实际执行：{step}",
+                        step=step,
+                        marker="PLAN_ONLY_STEP_DONE",
+                    )
+                    continue_count += 1
+                    prompt = _build_plan_only_recovery_prompt(step, plan_path, project_root)
+                    if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                        return 4
+                    continue
                 _write_text(plan_path, _mark_plan_done(plan_text, step))
                 _write_log(log_path, f"UI_MARKED_DONE: {step}")
                 _write_conversation_event(log_path, "status", f"已完成计划项：{step}", step=step, marker="STEP_DONE")
-                time.sleep(poll_seconds)
+                if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                    return 4
                 break
 
             continue_count += 1
@@ -614,7 +736,8 @@ def run_ui_loop(
                         plan_path,
                         original_plan_path,
                     )
-                    time.sleep(poll_seconds)
+                    if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                        return 4
                     continue
                 _write_log(log_path, f"UI_AMBIGUOUS_LIMIT: {step} count={continue_count}")
                 _write_conversation_event(
@@ -637,4 +760,5 @@ def run_ui_loop(
                 plan_path,
                 original_plan_path,
             )
-            time.sleep(poll_seconds)
+            if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                return 4

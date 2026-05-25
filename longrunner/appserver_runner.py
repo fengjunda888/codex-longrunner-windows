@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import dataclasses
 import contextvars
@@ -27,6 +27,10 @@ class AppServerError(RuntimeError):
 
 
 class ThreadUnavailableError(AppServerError):
+    pass
+
+
+class PlanReadError(AppServerError):
     pass
 
 
@@ -62,6 +66,19 @@ def _is_transient_runner_error(exc: BaseException) -> bool:
     return any(pattern in text for pattern in TRANSIENT_ERROR_PATTERNS)
 
 
+def _runner_error_category(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if "429" in text or "rate limit" in text:
+        return "API 429"
+    if "524" in text:
+        return "API 524"
+    if any(term in text for term in ("network", "connection", "connect", "reconnect", "timeout", "timed out", "app-server process is not running")):
+        return "网络断开"
+    if "thread" in text and any(pattern in text for pattern in THREAD_UNAVAILABLE_PATTERNS):
+        return "网络断开"
+    return "运行异常"
+
+
 def _is_thread_unavailable_error(exc: BaseException) -> bool:
     text = f"{type(exc).__name__}: {exc}".lower()
     return "thread" in text and any(pattern in text for pattern in THREAD_UNAVAILABLE_PATTERNS)
@@ -84,14 +101,9 @@ def _sleep_for_reconnect(
         retry_attempt=attempt,
         retry_delay_seconds=delay,
     )
-    end_at = time.time() + delay
-    while time.time() < end_at:
-        if _event_is_set(stop_event):
-            _write_log(log_path, "TRANSIENT_RETRY_STOP: stop requested")
-            return False
-        if _wait_if_paused(pause_event, stop_event, log_path):
-            return False
-        time.sleep(1.0)
+    if _interruptible_wait(delay, pause_event, stop_event, log_path):
+        _write_log(log_path, "TRANSIENT_RETRY_STOP: stop requested")
+        return False
     return True
 
 
@@ -108,7 +120,7 @@ def _conversation_path(log_path: Path) -> Path:
     override = _CONVERSATION_PATH_OVERRIDE.get()
     if override is not None:
         return override
-    return log_path.parent / "conversation.jsonl"
+    return log_path.parent / "conversation.md"
 
 
 def _write_conversation_event(log_path: Path, event: str, text: str = "", **meta: object) -> None:
@@ -121,11 +133,37 @@ def _write_conversation_event(log_path: Path, event: str, text: str = "", **meta
         **meta,
     }
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        if path.suffix.lower() == ".md":
+            handle.write(f"<!-- LONGRUNNER_EVENT {json.dumps(payload, ensure_ascii=False)} -->\n")
+            title = {"prompt": "LongRunner", "assistant": "Codex", "status": "Status", "thread": "Thread", "context": "Context"}.get(event, event or "Event")
+            marker = str(meta.get("marker") or "").strip()
+            if marker:
+                title += f" [{marker}]"
+            handle.write(f"\n## {title}\n\n")
+            if text:
+                handle.write(str(text).rstrip() + "\n\n")
+        else:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def _read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raw = path.read_bytes()
+        for encoding in ("utf-8-sig", "gb18030", "gbk", "cp1252"):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="replace")
+
+
+def _safe_read_text(path: Path) -> str:
+    try:
+        return _read_text(path)
+    except Exception as exc:
+        raise PlanReadError(f"Failed to read plan file {path}: {exc}") from exc
 
 
 def _write_text(path: Path, text: str) -> None:
@@ -149,7 +187,8 @@ def _find_next_plan_item(plan_text: str) -> Optional[str]:
 
 def _mark_plan_done(plan_text: str, item: str) -> str:
     pat = re.compile(rf"(?m)^\s*-\s*\[\s*\]\s+{re.escape(item)}\s*$")
-    return pat.sub(f"- [x] {item}", plan_text, count=1)
+    # Use function replacement so backslashes in `item` (e.g. C:\Users\...) are treated literally.
+    return pat.sub(lambda _m: f"- [x] {item}", plan_text, count=1)
 
 
 def _append_plan_blocked(plan_text: str, item: str, reason: str) -> str:
@@ -157,23 +196,56 @@ def _append_plan_blocked(plan_text: str, item: str, reason: str) -> str:
     return plan_text + f"\n\n<!-- [{ts}] BLOCKED: {item} | {reason} -->\n"
 
 
+def _defer_plan_item(plan_text: str, item: str, reason: str) -> str:
+    ts = _now_ts()
+    lines = plan_text.splitlines()
+    removed = False
+    kept: list[str] = []
+    pat = re.compile(rf"^\s*-\s*\[\s*\]\s+{re.escape(item)}\s*$")
+    for line in lines:
+        if not removed and pat.match(line):
+            removed = True
+            continue
+        kept.append(line)
+    base = "\n".join(kept).rstrip()
+    block = [
+        "",
+        f"## LongRunner deferred items ({ts})",
+        "",
+        f"- [ ] {item}",
+        "",
+        f"<!-- [{ts}] DEFERRED: {item} | {reason} -->",
+    ]
+    return (base + "\n" + "\n".join(block).strip("\n") + "\n") if base else ("\n".join(block).strip("\n") + "\n")
+
+
 def _append_plan_reopen_items(plan_text: str, items: list[str], audit_text: str = "") -> str:
     ts = _now_ts()
     clean_items = []
     for item in items:
         item = re.sub(r"^\s*-\s*\[\s*\]\s+", "", item).strip()
+        item = _normalize_reopen_item(item)
         if item and item not in clean_items:
             clean_items.append(item)
     if not clean_items:
         clean_items = ["根据最终审计继续修复未完成问题"]
     block = [plan_text.rstrip(), "", f"## LongRunner final audit reopened items ({ts})", ""]
     block.extend(f"- [ ] {item}" for item in clean_items[:20])
-    if audit_text.strip():
-        preview = audit_text.strip()
-        if len(preview) > 4000:
-            preview = preview[:4000] + "\n..."
-        block.extend(["", "<!-- LongRunner audit note:", preview, "-->"])
     return "\n".join(block) + "\n"
+
+
+def _normalize_reopen_item(item: str) -> str:
+    item = re.sub(r"\s+", " ", item or "").strip()
+    if not item:
+        return ""
+    lower = item.lower()
+    if (
+        "python interpreter" in lower
+        and ("py_compile" in lower or "compile" in lower)
+        and ("final audit" in lower or "audit smoke" in lower)
+    ):
+        return "重新运行最终审计烟测，确认 Python 可用并执行 py_compile 与输出契约检查"
+    return item[:240].rstrip()
 
 
 def _extract_reopen_items(text: str) -> list[str]:
@@ -199,12 +271,256 @@ def _is_non_action_echo(text: str, step_text: str) -> bool:
         return False
     echo_forms = {
         step_normalized,
-        f"当前项:{step_normalized}",
+        f"当前项{step_normalized}",
         f"当前项：{step_normalized}",
-        f"当前计划项:{step_normalized}",
+        f"当前计划项{step_normalized}",
         f"当前计划项：{step_normalized}",
     }
     return normalized in echo_forms
+
+
+_DOC_STEP_TERMS = (
+    "plan.md",
+    "plan.original",
+    "agents.md",
+    "handoff.md",
+    "readme",
+    "doc",
+    "docs",
+    "markdown",
+    "\u6587\u6863",
+    "\u8bf4\u660e",
+    "\u8bb0\u5f55",
+    "\u77e5\u8bc6\u5e93",
+)
+
+_PLAN_ONLY_TERMS = (
+    "plan.md",
+    "plan.original",
+    "checklist",
+    "todo",
+    "ledger",
+    "agents.md",
+    "handoff.md",
+    "\u8ba1\u5212",
+    "\u6267\u884c\u6e05\u5355",
+    "\u6e05\u5355",
+    "\u53f0\u8d26",
+    "\u52fe\u9009",
+    "\u62c6\u5206",
+    "\u8ffd\u52a0",
+    "\u8865\u5145\u5230",
+    "\u6574\u7406",
+    "\u5df2\u7ee7\u7eed\u8865\u8ba1\u5212",
+)
+
+_REAL_WORK_TERMS = (
+    "py_compile",
+    "pytest",
+    "unittest",
+    "npm test",
+    "npm run",
+    "pnpm",
+    "yarn",
+    "gradle",
+    "build",
+    "built",
+    "verified",
+    "verification",
+    "tested",
+    "test passed",
+    "implemented",
+    "fixed",
+    "created",
+    "updated",
+    "modified",
+    "\u5b9e\u73b0",
+    "\u4fee\u590d",
+    "\u6784\u5efa",
+    "\u6253\u5305",
+    "\u9a8c\u8bc1",
+    "\u6d4b\u8bd5",
+    "\u901a\u8fc7",
+)
+
+_CODE_PATH_RE = re.compile(
+    r"(?i)(?:^|[`\\s\"'(:])([^`\\s\"')]+\\.(?:py|js|jsx|ts|tsx|css|html|json|yaml|yml|toml|ps1|bat|cmd|sh|java|kt|xml|sql|vue|svelte|go|rs|cs|cpp|c|h|hpp|mdx))"
+)
+
+_PLAN_DOC_NAMES = {
+    "plan.md",
+    "plan.original.md",
+    "agents.md",
+    "handoff.md",
+    "readme.md",
+}
+
+_ABS_PATH_RE = re.compile(r"(?i)([A-Z]:[\\/][^\s\"'`<>|]+)")
+_OUTSIDE_PENDING_TERMS = (
+    "still old",
+    "stale",
+    "not refreshed",
+    "not updated",
+    "not synced",
+    "sync failed",
+    "needs sync",
+    "need sync",
+    "needs update",
+    "need update",
+    "needs modify",
+    "need modify",
+    "needs patch",
+    "need patch",
+    "requires modify",
+    "requires patch",
+    "requires update",
+    "permission",
+    "blocked",
+    "mismatch",
+    "outdated",
+    "未刷新",
+    "未更新",
+    "未同步",
+    "旧版",
+    "老版本",
+    "仍是旧版",
+    "不一致",
+    "不匹配",
+    "失败",
+    "缺失",
+    "需要修改",
+    "需要同步",
+    "需要更新",
+    "需要补充",
+    "需要写入",
+    "需要权限",
+    "阻塞",
+)
+_OUTSIDE_WRITE_TERMS = (
+    "modified",
+    "updated",
+    "patched",
+    "synced",
+    "refreshed",
+    "wrote",
+    "written",
+    "copy",
+    "copied",
+    "同步",
+    "刷新",
+    "更新",
+    "修改",
+    "写入",
+    "补丁",
+    "复制",
+)
+
+
+def _is_documentation_step(step_text: str) -> bool:
+    lower = (step_text or "").lower()
+    return any(term in lower for term in _DOC_STEP_TERMS)
+
+
+def _completion_mentions_real_files(text: str) -> bool:
+    paths = []
+    for match in _CODE_PATH_RE.finditer(text or ""):
+        raw = (match.group(1) or "").strip("`\"'.,;:)]}")
+        if raw:
+            paths.append(raw.replace("\\", "/").lower().split("/")[-1])
+    if not paths:
+        return False
+    return any(name not in _PLAN_DOC_NAMES for name in paths)
+
+
+def _is_plan_only_completion(text: str, step_text: str) -> bool:
+    if _is_documentation_step(step_text):
+        return False
+    lower = (text or "").lower()
+    compact = re.sub(r"\s+", "", lower)
+    plan_hits = sum(1 for term in _PLAN_ONLY_TERMS if term in lower or term in compact)
+    real_hits = sum(1 for term in _REAL_WORK_TERMS if term in lower or term in compact)
+    if _completion_mentions_real_files(text) and real_hits > 0:
+        return False
+    if plan_hits >= 2 and not _completion_mentions_real_files(text):
+        return True
+    if plan_hits >= 3 and real_hits <= 1:
+        return True
+    return False
+
+
+def _build_plan_only_recovery_prompt(step_text: str, plan_path: Path | None = None, project_root: Path | None = None) -> str:
+    plan_ref = _display_plan_path(plan_path, project_root)
+    return (
+        f"LongRunner noticed that the last reply only organized {plan_ref}, a checklist, or a ledger. "
+        "That does not count as completing the current plan item.\n"
+        f"Current item: {step_text}\n"
+        "Continue with real implementation, inspection, build, test, integration, or verification work for this item. "
+        "Do not only update the plan/checklist. "
+        "Only end with a separate STEP_DONE line after concrete work is done and verified as far as this environment allows. "
+        "If the item is genuinely blocked, record the blocker in the project files if useful, then continue any safe remaining work without asking the user."
+    )
+
+
+def _extract_outside_paths(text: str, project_root: Path) -> list[str]:
+    root = str(project_root.resolve()).replace("\\", "/").lower().rstrip("/")
+    found: list[str] = []
+    for match in _ABS_PATH_RE.finditer(text or ""):
+        raw = (match.group(1) or "").strip("`\"'.,;:)]}")
+        normalized = raw.replace("\\", "/").lower().rstrip("/")
+        if normalized.startswith(root):
+            continue
+        if normalized not in found:
+            found.append(normalized)
+    return found
+
+
+def _outside_pending_reason(text: str, project_root: Path) -> str:
+    outside_paths = _extract_outside_paths(text, project_root)
+    if not outside_paths:
+        return ""
+    lower = (text or "").lower()
+    compact = re.sub(r"\s+", "", lower)
+    if not any(term in lower or term in compact for term in _OUTSIDE_PENDING_TERMS):
+        return ""
+    return outside_paths[0]
+
+
+def _outside_write_completed(text: str, project_root: Path) -> bool:
+    outside_paths = _extract_outside_paths(text, project_root)
+    if not outside_paths:
+        return False
+    lower = (text or "").lower()
+    compact = re.sub(r"\s+", "", lower)
+    if any(term in lower or term in compact for term in _OUTSIDE_PENDING_TERMS):
+        return False
+    return any(term in lower or term in compact for term in _OUTSIDE_WRITE_TERMS)
+
+
+def _build_outside_scope_continue_prompt(step_text: str, outside_path: str, project_scope: str) -> str:
+    scope_note = (
+        "Project boundary currently allows project-external modification."
+        if project_scope == "outside_readwrite"
+        else "Project boundary currently does not allow project-external modification."
+    )
+    return (
+        f"The current item still depends on real changes outside the current project root: {outside_path}\n"
+        f"{scope_note}\n"
+        f"Current item: {step_text}\n"
+        "Do not treat repository-side scripts, checklists, or local docs as completion. "
+        "Continue the real external implementation, sync, patch, or verification work on the true target. "
+        "Only output STEP_DONE after the external target is actually updated and re-verified."
+    )
+
+
+def _build_outside_scope_block_reason(step_text: str, outside_path: str, project_scope: str) -> str:
+    if project_scope == "project_only":
+        return f"current item requires reading/modifying outside the project root: {outside_path}"
+    return f"current item requires modifying an outside path: {outside_path}"
+
+
+def _normalize_outside_scope_conflict(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"pause", "defer"} else "pause"
 
 
 @dataclasses.dataclass
@@ -236,6 +552,15 @@ def _display_plan_path(path: Path | None, project_root: Path | None = None) -> s
     return str(path)
 
 
+def _format_project_time_session_name(project_root: str) -> str:
+    try:
+        base = Path(project_root).name.strip() or "Project"
+    except Exception:
+        base = "Project"
+    ts = _dt.datetime.now().strftime("%Y %m-%d-%H:%M")
+    return f"{base} {ts}"
+
+
 def _fmt_session_title(base_name: str, number: int) -> str:
     base_name = (base_name or "").strip()
     if not base_name:
@@ -243,9 +568,27 @@ def _fmt_session_title(base_name: str, number: int) -> str:
     return f"{base_name} {number}".strip()
 
 
+def _fmt_session_title_for_mode(
+    base_name: str,
+    number: int,
+    session_name_mode: str = "manual",
+    project_root: Path | None = None,
+) -> str:
+    if session_name_mode == "project_time":
+        if project_root is not None:
+            return _format_project_time_session_name(str(project_root))
+        return _format_project_time_session_name(base_name or "Project")
+    return _fmt_session_title(base_name, number)
+
+
+def _normalize_session_name_mode(value: object) -> str:
+    mode = str(value or "").strip()
+    return mode if mode in {"manual", "project_time"} else "manual"
+
+
 def _build_step_prompt(step_text: str) -> str:
     return f"""【LongRunner 自动发送】
-阅读此项目根目录的 AGENTS.md 文件。我需接着上一个对话框继续完成项目。
+阅读当前项目根目录的 AGENTS.md。继续接着上一个对话完成项目。
 如需细节，请同时阅读项目根目录的 plan.md 全文。
 
 当前按顺序推进这一项；完成后 LongRunner 会自动进入下一项：
@@ -255,7 +598,7 @@ def _build_step_prompt(step_text: str) -> str:
 - 直接动手做，不要只讨论方案。
 - 不要在回复开头复述、确认或改写本任务；直接开始检查、修改或验证。
 - 不要越级一次性做完后续全部计划项；本轮完成当前项即可。
-- 严格遵守 AGENTS.md：不删文件、不部署、不改服务器/Nginx；任何需要用户确认的高风险动作，必须停止。
+- 严格遵守 AGENTS.md；任何需要用户确认的高风险动作，必须停止。
 - 如果这条计划已经完成，请在最后单独输出一行：STEP_DONE
 - 如果因为需要用户确认、权限或外部依赖而无法继续，请在最后单独输出一行：NEEDS_USER
 """
@@ -344,7 +687,9 @@ Audit requirements:
 - Do not mark the audit done while any original-plan item is only documented, partially absorbed into another change, unverified, or lacking concrete evidence.
 - If parent items are complete but child items remain, reopen the concrete child items instead of reporting completion.
 - If everything in the original user plan is truly implemented and verified as far as this environment allows, end with a separate line: PLAN_AUDIT_DONE
-- If any real work remains, list concrete new checklist items using markdown lines that start with "- [ ] ", then end with a separate line: PLAN_AUDIT_INCOMPLETE
+- If any real work remains, list concise, user-facing checklist items using markdown lines that start with "- [ ] ", then end with a separate line: PLAN_AUDIT_INCOMPLETE
+- Write reopened checklist items in the same language as the original user plan when obvious. For Chinese original plans, use Chinese.
+- Do not reopen an item as a long environment explanation. Convert blocked verification into a short actionable task.
 - {_confirm_instruction(confirm_policy, project_root, project_scope, network_access)}
 """
 
@@ -388,9 +733,9 @@ def _build_no_interrupt_recovery_prompt(
         "Do not output NEEDS_USER now.\n"
         "If this item is blocked by credentials, live data, manual approval, a device, or an unavailable external dependency:\n"
         "1. Finish every remaining part of this item that can be done without the user.\n"
-        "2. Clearly state the exact remaining blocker and what you completed.\n"
-        "3. Then end with a separate line: STEP_DONE\n"
-        "This lets LongRunner continue later plan items and revisit the blocker during the final audit.\n"
+        "2. Record the exact blocker as an unchecked concrete subtask in the plan/checklist if it is still required.\n"
+        "3. Continue with the next safe concrete work item instead of asking the user.\n"
+        "Do not output STEP_DONE merely because you recorded a blocker or organized the plan.\n"
         "Only output NEEDS_USER if AGENTS.md forbids any safe continuation or the whole project has no remaining work that can proceed."
     )
 
@@ -406,11 +751,8 @@ def _build_step_prompt_policy(
 ) -> str:
     plan_ref = _display_plan_path(plan_path, project_root)
     original_ref = _display_plan_path(original_plan_path, project_root)
-    return f"""阅读 AGENTS.md、{original_ref} 和 {plan_ref}。
-继续做计划，当前计划项：{step_text}
-把原始计划当作用户直接发给 Codex 的完整计划，不能偷懒、缩小范围或跳过细项。
-完成当前计划项后，最后单独输出一行 STEP_DONE；需要我确认时，最后单独输出一行 NEEDS_USER。
-"""
+    return f"""阅读 AGENTS.md、{original_ref} 和 {plan_ref}，继续做计划，当前计划项：{step_text}
+把原始计划当作用户直接发给 Codex 的完整计划，不能偷懒、缩小范围或跳过细项。完成当前计划项后，最后单独输出一行 STEP_DONE；需要我确认时，最后单独输出一行 NEEDS_USER。"""
 
 
 def _build_next_step_prompt_policy(
@@ -437,11 +779,11 @@ def _build_continue_prompt_policy(
 
 
 def _build_completion_summary_prompt(project_root: Path) -> str:
-    return f"""通读`{project_root}`当前项目文件夹，把你学的关于项目的知识保存在这项目的 AGENTS.md 中，用中文，格式清晰。
+    return f"""通读 `{project_root}` 当前项目文件夹，把本轮新学到的项目知识追加保存到这个项目的 AGENTS.md 中，用中文，格式清晰。
 
 要求：
-- 只能在原来的 AGENTS.md 末尾追加内容。
-- 不要动原来的 AGENTS.md 已有的内容。
+- 只能在原 AGENTS.md 末尾追加内容。
+- 不要改写 AGENTS.md 已有内容。
 - 只写对后续继续开发有帮助的项目知识、实现状态、风险点、运行方式。
 - 完成后最后单独输出一行：SUMMARY_DONE
 """
@@ -467,7 +809,7 @@ def _build_summary_prompt(project_root: Path) -> str:
 硬性要求：
 - 只能追加，不能删除或改写 AGENTS.md 现有内容。
 - 用中文，结构清晰。
-- 只写对后续继续干活有帮助的项目知识、实现状态、风险点、运行方式。
+- 只写对后续继续开发有帮助的项目知识、实现状态、风险点、运行方式。
 - 完成后最后单独输出一行：SUMMARY_DONE
 """
 
@@ -529,31 +871,29 @@ def _local_project_summary(project_root: Path) -> str:
 
 ---
 
-# {now} LongRunner 本地自动追加知识库（只追加，不覆盖）
+# {now} LongRunner 本地自动追加知识（只追加，不覆盖）
 
-> 本节由 Codex LongRunner 在运行前本地只读盘点生成，用于替代耗时的模型全盘预读。只记录对后续继续开发有帮助的信息。
+> 本节由 Codex LongRunner 在运行前基于本地只读扫描生成，用于补充项目结构与实现状态摘要。
 
 ## 本轮目录观察
 
 - 项目根目录：`{project_root}`
-- 关键文件数量抽样：{len(files)} 个文件被纳入轻量盘点；已跳过 `.git`、虚拟环境、构建产物和缓存目录。
-- 核心入口仍以 `app.py` 为主；前端资源主要在 `static/`；安卓壳相关文件在 `native-apps/android/`；LongRunner 工具位于 `tools/codex-longrunner/`。
-- 当前可见静态资源数量：{static_count}；安卓工程文件数量：{android_count}；LongRunner 工具文件数量：{tool_count}。
+- 抽样纳入扫描的关键文件数：{len(files)}
+- 主要目录规模：`static/` {static_count} 个文件，`native-apps/android/` {android_count} 个文件，`tools/codex-longrunner/` {tool_count} 个文件
 
 ## 关键实现确认
 
-- 工作台入口：{'已在 app.py 中确认 render_workbench' if has_workbench else '本轮未在 app.py 预览中确认'}。
-- 线索详情入口：{'已在 app.py 中确认 render_lead_detail' if has_lead_detail else '本轮未在 app.py 预览中确认'}。
-- 快速跟进区域：{'已发现 quick_followup / quick-followup 相关实现' if has_quick_followup else '本轮未在 app.py 预览中确认'}。
-- 待办能力：{'已发现 create_task 与 tasks 表相关实现' if has_tasks else '本轮未在 app.py 预览中确认'}。
-- AI 规则能力：{'已发现线索 AI 分析或 AI API 相关实现' if has_ai else '本轮未在 app.py 预览中确认'}。
-- 移动通知能力：{'已发现 mobile_notifications 相关实现' if has_notifications else '本轮未在 app.py 预览中确认'}。
+- 工作台入口：{"已在 app.py 中确认 render_workbench" if has_workbench else "本轮未在 app.py 预览中确认"}
+- 线索详情入口：{"已在 app.py 中确认 render_lead_detail" if has_lead_detail else "本轮未在 app.py 预览中确认"}
+- 快速跟进能力：{"已发现 quick_followup / quick-followup 相关实现" if has_quick_followup else "本轮未在 app.py 预览中确认"}
+- 任务能力：{"已发现 create_task 与 tasks 表相关实现" if has_tasks else "本轮未在 app.py 预览中确认"}
+- AI 能力：{"已发现 AI 分析或 AI API 相关实现" if has_ai else "本轮未在 app.py 预览中确认"}
+- 移动通知能力：{"已发现 mobile_notifications 相关实现" if has_notifications else "本轮未在 app.py 预览中确认"}
 
 ## 后续开发提醒
 
-- 本轮优化“线索跟进闭环简单化”应优先改工作台卡片主动作、线索详情快速跟进区、待办联动和 AI 默认入口。
-- 继续遵守既有规则：不删除文件，不重建数据库，不部署服务器，不改 Nginx。
-- `AGENTS.md` 只能追加；后续若再次自动总结，也应继续追加新节而不是修改旧节。
+- 继续遵守现有安全规则，不删除文件，不覆盖 AGENTS.md 既有内容。
+- 后续若再次自动总结，仍应只做追加，不改写历史知识。
 """
 
 
@@ -591,6 +931,7 @@ class _AppServerConnection:
         run_mode: str = "background",
         model: str = "",
         effort: str = "medium",
+        fast_mode: bool = False,
         sandbox: str = "danger-full-access",
         pause_event: "object | None" = None,
         stop_event: "object | None" = None,
@@ -601,6 +942,7 @@ class _AppServerConnection:
         self.run_mode = run_mode if run_mode in {"background", "desktop"} else "background"
         self.model = (model or "").strip()
         self.effort = effort if effort in {"low", "medium", "high", "xhigh"} else "medium"
+        self.fast_mode = bool(fast_mode)
         self.sandbox = sandbox if sandbox in {"danger-full-access", "workspace-write"} else "danger-full-access"
         self.pause_event = pause_event
         self.stop_event = stop_event
@@ -685,7 +1027,7 @@ class _AppServerConnection:
                 creationflags=creationflags,
             )
             _write_log(self.log_path, f"DESKTOP_APP_OPEN: project={self.project_root}")
-            time.sleep(2.0)
+            _interruptible_wait(2.0, self.pause_event, self.stop_event, self.log_path)
         except Exception as exc:
             _write_log(self.log_path, f"WARN: failed to open Codex Desktop: {exc}")
 
@@ -915,6 +1257,9 @@ class _AppServerConnection:
             params["model"] = self.model
         if self.effort:
             params["config"] = {"model_reasoning_effort": self.effort}
+        if self.fast_mode:
+            params["fastMode"] = True
+            params["fast_mode"] = True
         result = self.request(
             "thread/start",
             params,
@@ -942,7 +1287,7 @@ class _AppServerConnection:
                 if not _is_transient_runner_error(exc):
                     raise
                 attempt += 1
-                _write_log(self.log_path, f"TRANSIENT_START_THREAD: {exc}")
+                _write_log(self.log_path, f"TRANSIENT_START_THREAD[{_runner_error_category(exc)}]: {exc}")
                 self.close()
                 if not _sleep_for_reconnect(self.log_path, self.pause_event, self.stop_event, "start_thread", attempt):
                     raise
@@ -964,6 +1309,7 @@ class _AppServerConnection:
                     "input": [{"type": "text", "text": prompt}],
                     **({"model": self.model} if self.model else {}),
                     "effort": self.effort,
+                    **({"fastMode": True, "fast_mode": True} if self.fast_mode else {}),
                 },
             }
         )
@@ -1067,7 +1413,7 @@ class _AppServerConnection:
                 if not _is_transient_runner_error(exc):
                     raise
                 attempt += 1
-                _write_log(self.log_path, f"TRANSIENT_RUN_TURN: thread={thread_id} error={exc}")
+                _write_log(self.log_path, f"TRANSIENT_RUN_TURN[{_runner_error_category(exc)}]: thread={thread_id} error={exc}")
                 self.close()
                 if not _sleep_for_reconnect(self.log_path, self.pause_event, self.stop_event, "run_turn", attempt):
                     raise
@@ -1133,10 +1479,31 @@ def _wait_if_paused(pause_event: "object | None", stop_event: "object | None", l
         if _event_is_set(stop_event):
             _write_log(log_path, "PAUSE_STOP: stop requested while paused")
             return True
-        time.sleep(0.5)
+        if stop_event is not None and getattr(stop_event, "wait", None):
+            stop_event.wait(0.5)
+        else:
+            threading.Event().wait(0.5)
     _write_log(log_path, "RESUME: pause cleared")
     _write_conversation_event(log_path, "status", "LongRunner 已继续执行", marker="RESUMED")
     return False
+
+
+def _interruptible_wait(seconds: float, pause_event: "object | None", stop_event: "object | None", log_path: Path) -> bool:
+    deadline = time.monotonic() + max(0.0, float(seconds or 0.0))
+    while time.monotonic() < deadline:
+        if _event_is_set(stop_event):
+            return True
+        if _wait_if_paused(pause_event, stop_event, log_path):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if stop_event is not None and getattr(stop_event, "wait", None):
+            if stop_event.wait(min(0.5, remaining)):
+                return True
+        else:
+            threading.Event().wait(min(0.5, remaining))
+    return _event_is_set(stop_event)
 
 
 def run_loop(
@@ -1150,13 +1517,16 @@ def run_loop(
     pause_event: "object | None" = None,
     session_base_name: str = "",
     session_start_number: int = 1,
+    session_name_mode: str = "manual",
     preflight_summary: bool = True,
     run_mode: str = "background",
     model: str = "",
     effort: str = "medium",
+    fast_mode: bool = False,
     confirm_policy: str = "auto_continue",
     project_scope: str = "outside_readonly",
     network_access: str = "network_disabled",
+    outside_scope_conflict: str = "pause",
     conversation_path: Path | None = None,
     original_plan_path: Path | None = None,
 ) -> int:
@@ -1174,13 +1544,16 @@ def run_loop(
             pause_event=pause_event,
             session_base_name=session_base_name,
             session_start_number=session_start_number,
+            session_name_mode=session_name_mode,
             preflight_summary=preflight_summary,
             run_mode=run_mode,
             model=model,
             effort=effort,
+            fast_mode=fast_mode,
             confirm_policy=confirm_policy,
             project_scope=project_scope,
             network_access=network_access,
+            outside_scope_conflict=outside_scope_conflict,
             original_plan_path=original_plan_path,
         )
     finally:
@@ -1199,13 +1572,16 @@ def _run_loop_impl(
     pause_event: "object | None" = None,
     session_base_name: str = "",
     session_start_number: int = 1,
+    session_name_mode: str = "manual",
     preflight_summary: bool = True,
     run_mode: str = "background",
     model: str = "",
     effort: str = "medium",
+    fast_mode: bool = False,
     confirm_policy: str = "auto_continue",
     project_scope: str = "outside_readonly",
     network_access: str = "network_disabled",
+    outside_scope_conflict: str = "pause",
     original_plan_path: Path | None = None,
 ) -> int:
     project_root = project_root.resolve()
@@ -1246,11 +1622,14 @@ def _run_loop_impl(
             pause_event=pause_event,
             session_base_name=session_base_name,
             session_start_number=session_start_number,
+            session_name_mode=session_name_mode,
             preflight_summary=preflight_summary,
             model=model,
             effort=effort,
+            fast_mode=fast_mode,
             confirm_policy=confirm_policy,
             project_scope=project_scope,
+            outside_scope_conflict=outside_scope_conflict,
             network_access=network_access,
             original_plan_path=original_plan_path,
         )
@@ -1259,12 +1638,16 @@ def _run_loop_impl(
     confirm_policy = confirm_policy if confirm_policy in {"auto_continue", "pause", "no_interrupt"} else "auto_continue"
     project_scope = project_scope if project_scope in {"outside_readonly", "outside_readwrite", "project_only"} else "outside_readonly"
     network_access = network_access if network_access in {"network_disabled", "network_enabled"} else "network_disabled"
+    outside_scope_conflict = _normalize_outside_scope_conflict(outside_scope_conflict)
     sandbox = "danger-full-access" if project_scope == "outside_readwrite" else "workspace-write"
-    _write_log(log_path, f"START: project={project_root} plan={plan_path} originalPlan={original_plan_path} stopAt={stop_at} mode={run_mode} model={model or '-'} effort={effort} confirmPolicy={confirm_policy} projectScope={project_scope} networkAccess={network_access}")
+    _write_log(log_path, f"START: project={project_root} plan={plan_path} originalPlan={original_plan_path} stopAt={stop_at} mode={run_mode} model={model or '-'} effort={effort} fastMode={bool(fast_mode)} confirmPolicy={confirm_policy} projectScope={project_scope} outsideScopeConflict={outside_scope_conflict} networkAccess={network_access}")
 
     session_number = int(session_start_number or 1)
+    session_name_mode = _normalize_session_name_mode(session_name_mode)
     current_thread_id: Optional[str] = None
     first_prompt_in_thread = True
+    last_rotation_at = 0.0
+    last_rotation_tokens = -1
 
     with _AppServerConnection(
         project_root,
@@ -1272,12 +1655,13 @@ def _run_loop_impl(
         run_mode=run_mode,
         model=model,
         effort=effort,
+        fast_mode=fast_mode,
         sandbox=sandbox,
         pause_event=pause_event,
         stop_event=stop_event,
     ) as conn:
         if preflight_summary:
-            title = _fmt_session_title(session_base_name, session_number)
+            title = _fmt_session_title_for_mode(session_base_name, session_number, session_name_mode, project_root)
             current_thread_id = conn.start_thread(title)
             first_prompt_in_thread = True
             _write_log(log_path, f"THREAD_START: {current_thread_id}")
@@ -1294,11 +1678,11 @@ def _run_loop_impl(
             if _wait_if_paused(pause_event, stop_event, log_path):
                 return 4
 
-            plan_text = _read_text(plan_path)
+            plan_text = _safe_read_text(plan_path)
             step = _find_next_plan_item(plan_text)
             if not step:
                 if not current_thread_id:
-                    title = _fmt_session_title(session_base_name, session_number)
+                    title = _fmt_session_title_for_mode(session_base_name, session_number, session_name_mode, project_root)
                     current_thread_id = conn.start_thread(title)
                     _write_log(log_path, f"THREAD_START_AUDIT: {current_thread_id}")
                     _write_conversation_event(log_path, "thread", f"审计对话：{title}", thread_id=current_thread_id, title=title, marker="THREAD_ROTATE")
@@ -1321,7 +1705,8 @@ def _run_loop_impl(
                     current_thread_id = None
                     first_prompt_in_thread = True
                     session_number += 1
-                    time.sleep(poll_seconds)
+                    if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                        return 4
                     continue
                 audit_marker = _extract_completion_marker(audit_out)
                 _write_conversation_event(log_path, "assistant", audit_out, thread_id=current_thread_id, step="", marker=audit_marker or "FINAL_AUDIT")
@@ -1337,7 +1722,8 @@ def _run_loop_impl(
                         current_thread_id = None
                         first_prompt_in_thread = True
                         session_number += 1
-                        time.sleep(poll_seconds)
+                        if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                            return 4
                         continue
                     _write_conversation_event(log_path, "assistant", done_out, thread_id=current_thread_id, step="", marker="DONE")
                     _write_log(log_path, "DONE: final audit passed")
@@ -1346,7 +1732,8 @@ def _run_loop_impl(
                 _write_text(plan_path, _append_plan_reopen_items(plan_text, reopen_items, audit_out))
                 _write_log(log_path, f"FINAL_AUDIT_REOPEN: items={len(reopen_items) or 1}")
                 _write_conversation_event(log_path, "status", "最终审计发现未完成问题，已追加回计划继续执行。", marker="PLAN_AUDIT_INCOMPLETE")
-                time.sleep(poll_seconds)
+                if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                    return 4
                 continue
 
             usage = conn.get_thread_usage(current_thread_id) if current_thread_id else None
@@ -1372,12 +1759,19 @@ def _run_loop_impl(
                     marker="CONTEXT_USAGE",
                 )
 
-            if current_thread_id and usage and usage.context_tokens >= dynamic_stop_at:
+            if (
+                current_thread_id
+                and usage
+                and usage.context_tokens >= dynamic_stop_at
+                and (time.monotonic() - last_rotation_at >= 30.0 or usage.context_tokens != last_rotation_tokens)
+            ):
                 _write_log(log_path, "ROTATE: context >= threshold; append local summary then start new session")
                 _append_local_project_summary(project_root, log_path)
                 current_thread_id = None
                 first_prompt_in_thread = True
                 session_number += 1
+                last_rotation_at = time.monotonic()
+                last_rotation_tokens = usage.context_tokens
 
             _write_log(log_path, f"STEP: {step}")
             _write_conversation_event(log_path, "status", f"当前计划项：{step}", step=step, marker="CURRENT_STEP")
@@ -1404,15 +1798,17 @@ def _run_loop_impl(
                 usage = conn.get_thread_usage(current_thread_id) if current_thread_id else None
                 if current_thread_id and usage:
                     dynamic_stop_at = int(usage.model_context_window * (threshold_pct / 100.0))
-                    if usage.context_tokens >= dynamic_stop_at:
+                    if usage.context_tokens >= dynamic_stop_at and (time.monotonic() - last_rotation_at >= 30.0 or usage.context_tokens != last_rotation_tokens):
                         _write_log(log_path, "ROTATE_DURING_STEP: context >= threshold; append local summary then continue step in new session")
                         _append_local_project_summary(project_root, log_path)
                         current_thread_id = None
                         first_prompt_in_thread = True
                         session_number += 1
+                        last_rotation_at = time.monotonic()
+                        last_rotation_tokens = usage.context_tokens
 
                 if not current_thread_id:
-                    title = _fmt_session_title(session_base_name, session_number)
+                    title = _fmt_session_title_for_mode(session_base_name, session_number, session_name_mode, project_root)
                     current_thread_id = conn.start_thread(title)
                     first_prompt_in_thread = True
                     _write_log(log_path, f"THREAD_ROTATE: {current_thread_id}")
@@ -1446,7 +1842,8 @@ def _run_loop_impl(
                     first_prompt_in_thread = True
                     session_number += 1
                     prompt = _build_step_prompt_policy(step, confirm_policy, project_root, project_scope, network_access, plan_path, original_plan_path)
-                    time.sleep(poll_seconds)
+                    if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                        return 4
                     continue
                 marker = _extract_completion_marker(out)
                 _write_conversation_event(
@@ -1459,6 +1856,52 @@ def _run_loop_impl(
                     continue_count=continue_count,
                 )
                 _write_log(log_path, f"TURN_DONE: thread={current_thread_id} chars={len(out)} continueCount={continue_count}")
+
+                outside_pending_path = _outside_pending_reason(out, project_root)
+                if outside_pending_path:
+                    if project_scope == "outside_readwrite":
+                        if not _outside_write_completed(out, project_root):
+                            _write_log(log_path, f"OUTSIDE_SCOPE_CONTINUE: {step} path={outside_pending_path}")
+                            _write_conversation_event(
+                                log_path,
+                                "status",
+                                f"当前项仍依赖项目外真实落地，LongRunner 继续要求修复外部目标并复验：{outside_pending_path}",
+                                thread_id=current_thread_id,
+                                step=step,
+                                marker="OUTSIDE_SCOPE_CONTINUE",
+                            )
+                            continue_count += 1
+                            prompt = _build_outside_scope_continue_prompt(step, outside_pending_path, project_scope)
+                            if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                                return 4
+                            continue
+                    else:
+                        reason = _build_outside_scope_block_reason(step, outside_pending_path, project_scope)
+                        if outside_scope_conflict == "defer":
+                            _write_log(log_path, f"OUTSIDE_SCOPE_DEFERRED: {step} path={outside_pending_path}")
+                            _write_conversation_event(
+                                log_path,
+                                "status",
+                                f"当前项需要项目外真实修改，已按设置跳过当前项并继续后续计划：{outside_pending_path}",
+                                thread_id=current_thread_id,
+                                step=step,
+                                marker="OUTSIDE_SCOPE_DEFER",
+                            )
+                            _write_text(plan_path, _defer_plan_item(plan_text, step, reason))
+                            if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                                return 4
+                            break
+                        _write_log(log_path, f"OUTSIDE_SCOPE_BLOCKED: {step} path={outside_pending_path}")
+                        _write_conversation_event(
+                            log_path,
+                            "status",
+                            f"当前项需要项目外真实修改，按项目边界已暂停：{outside_pending_path}",
+                            thread_id=current_thread_id,
+                            step=step,
+                            marker="NEEDS_USER",
+                        )
+                        _write_text(plan_path, _append_plan_blocked(plan_text, step, reason))
+                        return 1
 
                 if _is_non_action_echo(out, step):
                     _write_log(log_path, f"NON_ACTION_ECHO: {step}")
@@ -1500,7 +1943,8 @@ def _run_loop_impl(
                             plan_path,
                             original_plan_path,
                         )
-                        time.sleep(poll_seconds)
+                        if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                            return 4
                         continue
                     _write_log(log_path, f"BLOCKED: {step}")
                     _write_conversation_event(log_path, "status", f"需要人工确认：{step}", step=step, marker="NEEDS_USER")
@@ -1513,10 +1957,26 @@ def _run_loop_impl(
                     return 1
 
                 if marker == "STEP_DONE":
+                    if _is_plan_only_completion(out, step):
+                        _write_log(log_path, f"PLAN_ONLY_STEP_DONE_IGNORED: {step}")
+                        _write_conversation_event(
+                            log_path,
+                            "status",
+                            f"Codex 只整理了计划或清单，不算完成当前项；LongRunner 继续要求实际执行：{step}",
+                            thread_id=current_thread_id,
+                            step=step,
+                            marker="PLAN_ONLY_STEP_DONE",
+                        )
+                        continue_count += 1
+                        prompt = _build_plan_only_recovery_prompt(step, plan_path, project_root)
+                        if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                            return 4
+                        continue
                     _write_text(plan_path, _mark_plan_done(plan_text, step))
                     _write_log(log_path, f"MARKED_DONE: {step}")
                     _write_conversation_event(log_path, "status", f"已完成计划项：{step}", step=step, marker="STEP_DONE")
-                    time.sleep(poll_seconds)
+                    if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                        return 4
                     break
 
                 continue_count += 1
@@ -1538,7 +1998,8 @@ def _run_loop_impl(
                             plan_path,
                             original_plan_path,
                         )
-                        time.sleep(poll_seconds)
+                        if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                            return 4
                         continue
                     _write_log(log_path, f"AMBIGUOUS_LIMIT: {step} count={continue_count}")
                     _write_conversation_event(
@@ -1552,4 +2013,5 @@ def _run_loop_impl(
                     return 1
                 _write_log(log_path, f"CONTINUE: {step} count={continue_count}")
                 prompt = _build_continue_prompt_policy(step, confirm_policy, project_root, project_scope, network_access, plan_path, original_plan_path)
-                time.sleep(poll_seconds)
+                if _interruptible_wait(poll_seconds, pause_event, stop_event, log_path):
+                    return 4

@@ -9,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -49,7 +50,8 @@ def _find_next_plan_item(plan_text: str) -> Optional[str]:
 
 def _mark_plan_done(plan_text: str, item: str) -> str:
     pat = re.compile(rf"(?m)^\s*-\s*\[\s*\]\s+{re.escape(item)}\s*$")
-    return pat.sub(f"- [x] {item}", plan_text, count=1)
+    # Use function replacement so backslashes in `item` (e.g. C:\Users\...) are treated literally.
+    return pat.sub(lambda _m: f"- [x] {item}", plan_text, count=1)
 
 
 def _append_plan_blocked(plan_text: str, item: str, reason: str) -> str:
@@ -509,7 +511,11 @@ def run_loop(
         new_text = _mark_plan_done(plan_text, step)
         _write_text(plan_path, new_text)
         _write_log(log_path, f"MARKED_DONE: {step}")
-        time.sleep(poll_seconds)
+        if stop_event is not None and getattr(stop_event, "wait", None):
+            if stop_event.wait(max(0.0, float(poll_seconds or 0.0))):
+                return 4
+        else:
+            threading.Event().wait(max(0.0, float(poll_seconds or 0.0)))
 
 
 def main(argv: Optional[list[str]] = None) -> int:

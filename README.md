@@ -130,7 +130,7 @@ The app supports:
 - one-click open of raw conversation record
 - export to `MD`
 - export to `TXT`
-- custom save path for `conversation.jsonl`
+- custom save path for `conversation.md`
 
 ## Important Behavior
 
@@ -157,8 +157,8 @@ You should use clear project rules in `AGENTS.md`, especially for:
 
 If you publish installer-only releases, use names like:
 
-- `CodexLongRunner-Setup-v0.6.35.exe`
-- `CodexLongRunner-v0.6.35.zip`
+- `CodexLongRunner-Setup-v0.6.67.exe`
+- `CodexLongRunner-v0.6.67.zip`
 
 ## Support
 

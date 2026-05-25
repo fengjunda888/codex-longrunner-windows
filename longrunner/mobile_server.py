@@ -170,6 +170,7 @@ pre {{
   font-size: 12px;
   line-height: 1.45;
 }}
+.detail {{ margin-top: 10px; }}
 .empty {{ padding: 28px 18px; color: var(--muted); text-align: center; }}
 </style>
 </head>
@@ -204,6 +205,18 @@ async function control(index, action) {{
   await load();
 }}
 
+async function loadDetail(index) {{
+  const node = document.getElementById(`detail-${{index}}`);
+  if (!node) return;
+  node.textContent = "加载中...";
+  try {{
+    const detail = await api(`/api/detail?index=${{index}}`);
+    node.textContent = detail.conversation_tail || "暂无对话输出";
+  }} catch (err) {{
+    node.textContent = err.message || "加载失败";
+  }}
+}}
+
 function render(data) {{
   const projects = data.projects || [];
   summary.textContent = `${{projects.length}} 个项目 · ${{data.running_count || 0}} 个运行中`;
@@ -229,7 +242,8 @@ function render(data) {{
         <button onclick="control(${{p.index}}, 'resume')" ${{(!(p.paused || p.needs_user) || p.stopping) ? "disabled" : ""}}>继续</button>
         <button class="danger" onclick="control(${{p.index}}, 'stop')" ${{!p.running ? "disabled" : ""}}>停止</button>
       </div>
-      <pre>${{esc(p.conversation_tail || "暂无对话输出")}}</pre>
+      <button class="detail" onclick="loadDetail(${{p.index}})">查看对话详情</button>
+      <pre id="detail-${{p.index}}">${{p.has_detail ? "点击查看对话详情" : "暂无缓存详情"}}</pre>
     </section>
   `).join("");
 }}
@@ -244,7 +258,7 @@ async function load() {{
 }}
 
 load();
-setInterval(load, 2500);
+setInterval(load, 5000);
 </script>
 </body>
 </html>
@@ -307,6 +321,20 @@ class MobileControlServer:
                         self._send_json(403, {"error": "forbidden"})
                         return
                     self._send_json(200, owner.app.mobile_snapshot())
+                    return
+                if parsed.path == "/api/detail":
+                    if not self._token_ok():
+                        self._send_json(403, {"error": "forbidden"})
+                        return
+                    query = parse_qs(parsed.query)
+                    index = int(query.get("index", ["-1"])[0])
+                    self._send_json(200, owner.app.mobile_project_detail(index))
+                    return
+                if parsed.path == "/api/perf":
+                    if not self._token_ok():
+                        self._send_json(403, {"error": "forbidden"})
+                        return
+                    self._send_json(200, owner.app.perf_snapshot())
                     return
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
 

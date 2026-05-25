@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import ctypes
 import json
@@ -17,27 +17,46 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from ctypes import wintypes
 
-from longrunner.appserver_runner import _default_original_plan_path, run_loop
+from longrunner.appserver_runner import AppServerError, PlanReadError, ThreadUnavailableError, _default_original_plan_path, run_loop
+from longrunner.desktop_ui_runner import DesktopUiError, run_ui_loop
 from longrunner.mobile_server import MobileControlServer
 
 
-APP_VERSION = "0.6.35"
+LRESULT = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+HCURSOR = getattr(wintypes, "HCURSOR", wintypes.HANDLE)
+
+APP_VERSION = "0.6.67"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
+DEFAULT_RUN_MODE = "background"
 DEFAULT_CONFIRM_POLICY = "no_interrupt"
+DEFAULT_PROJECT_SCOPE = "outside_readonly"
 DEFAULT_NETWORK_ACCESS = "network_enabled"
 DEFAULT_SIMPLE_MODE = False
 DEFAULT_COMPLETION_POWER_ACTION = "none"
-DEFAULT_COMPLETION_POWER_DELAY_MINUTES = 0
 DEFAULT_NOTIFY_ON_PLAN_DONE = True
 DEFAULT_NOTIFY_ON_NEEDS_USER = True
 DEFAULT_AUTO_GIT_BACKUP_ON_DONE = True
+DEFAULT_FAST_MODE = False
+DEFAULT_OUTSIDE_SCOPE_CONFLICT = "pause"
+DEFAULT_SESSION_NAME_MODE = "manual"
+CONVERSATION_EVENT_TAIL_BYTES = 24000
+CONVERSATION_INCREMENTAL_MAX_READ_BYTES = 131072
+CONVERSATION_RENDER_LIMIT_CHARS = 5000
+CONVERSATION_RENDER_MAX_EVENTS = 18
+CONVERSATION_POLL_MS = 12000
+PLAN_PROGRESS_POLL_MS = 15000
+MOBILE_SNAPSHOT_CACHE_SECONDS = 8.0
+PROCESS_STATUS_POLL_MS = 5000
+MOBILE_DETAIL_LIMIT_CHARS = 3000
+UI_TASK_BUDGET_MS = 16.0
+PROJECT_LOAD_BATCH_MS = 90
 
 LANGUAGE_VALUES = ("zh", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "pt", "ru")
 LANGUAGE_LABELS = {
     "zh": "中文(简体)",
-    "zh-TW": "中文（繁體）",
+    "zh-TW": "中文(繁體)",
     "en": "English",
     "ja": "日本語",
     "ko": "한국어",
@@ -45,16 +64,34 @@ LANGUAGE_LABELS = {
     "de": "Deutsch",
     "es": "Español",
     "pt": "Português",
-    "ru": "Русский"
+    "ru": "Русский",
 }
 LANGUAGE_CODES_BY_LABEL = {label: code for code, label in LANGUAGE_LABELS.items()}
 
 RUN_MODE_VALUES = ("background", "desktop", "ui")
 CONFIRM_POLICY_VALUES = ("auto_continue", "pause", "no_interrupt")
 PROJECT_SCOPE_VALUES = ("outside_readonly", "outside_readwrite", "project_only")
+OUTSIDE_SCOPE_CONFLICT_VALUES = ("pause", "defer")
 NETWORK_ACCESS_VALUES = ("network_disabled", "network_enabled")
 MODEL_VALUES = ("gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.5")
 EFFORT_VALUES = ("low", "medium", "high", "xhigh")
+SESSION_NAME_MODE_VALUES = ("manual", "project_time")
+COMPLETION_POWER_ACTION_VALUES = ("none", "sleep", "shutdown")
+
+FALLBACK_UI_TEXT = {
+    "conversation_recycle_bin": {"en": "Conversation recycle bin", "zh": "对话回收站"},
+    "recycle_conversation": {"en": "Recycle conversation", "zh": "放入对话回收站"},
+    "restore_conversation": {"en": "Restore conversation", "zh": "恢复对话"},
+    "conversation_recycled": {"en": "Conversation moved to recycle bin.", "zh": "已放入对话回收站。"},
+    "save": {"en": "Save", "zh": "保存"},
+    "saved": {"en": "Saved", "zh": "已保存"},
+    "plan_progress": {"en": "Plan progress: {value}", "zh": "计划完成度：{value}"},
+    "fast_mode": {"en": "Fast mode", "zh": "快速模式"},
+    "refresh_all": {"en": "Refresh all", "zh": "全部刷新"},
+    "save_settings": {"en": "Save settings", "zh": "保存设置"},
+    "settings_saved": {"en": "Settings saved.", "zh": "设置已保存。"},
+    "settings_unsaved": {"en": "Settings changed, not saved.", "zh": "设置已修改，未保存。"},
+}
 
 
 def _configure_text_widget(widget: tk.Text) -> None:
@@ -71,6 +108,44 @@ def _configure_text_widget(widget: tk.Text) -> None:
     except Exception:
         pass
 
+
+def _read_text_best_effort(path: Path) -> str:
+    raw = path.read_bytes()
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _error_category(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, PlanReadError) or any(term in text for term in ("read plan", "failed to read plan", "decode", "unicode", "utf-8", "missing plan")):
+        return "读取计划失败"
+    if isinstance(exc, ThreadUnavailableError):
+        return "网络断开"
+    if isinstance(exc, DesktopUiError):
+        return "UI 线程异常"
+    if isinstance(exc, AppServerError):
+        if "429" in text or "rate limit" in text:
+            return "API 429"
+        if "524" in text:
+            return "API 524"
+        if any(term in text for term in ("network", "connection", "connect", "reconnect", "timeout", "timed out", "app-server process is not running")):
+            return "网络断开"
+    if "429" in text or "rate limit" in text:
+        return "API 429"
+    if "524" in text:
+        return "API 524"
+    if any(term in text for term in ("network", "connection", "connect", "reconnect", "timeout", "timed out")):
+        return "网络断开"
+    if any(term in text for term in ("ui", "window", "clipboard", "focus")):
+        return "UI 线程异常"
+    if any(term in text for term in ("plan", "decode", "unicode", "utf-8")):
+        return "读取计划失败"
+    return "运行异常"
+
 UI_TEXT = {
     "en": {
         "window_title": "Codex LongRunner",
@@ -83,6 +158,7 @@ UI_TEXT = {
         "plan_inline": "Plan content (type directly)",
         "preflight_summary": "Summarize project to AGENTS.md before run",
         "session_name": "Conversation name",
+        "session_name_mode": "Conversation naming",
         "session_number": "Conversation number",
         "threshold": "Context threshold (%)",
         "run_mode": "Run mode",
@@ -90,9 +166,10 @@ UI_TEXT = {
         "intelligence": "Intelligence",
         "confirm_policy": "Confirm policy",
         "project_scope": "Project boundary",
+        "outside_scope_conflict": "When boundary blocks external changes",
         "network_access": "Network requests",
-        "completion_power_action": "After completion",
-        "completion_power_delay": "Delay (minutes)",
+        "global_completion_power_action": "After all projects stop",
+        "global_completion_power_delay": "Delay (minutes)",
         "notify_on_plan_done": "Desktop notify on project completion",
         "notify_on_needs_user": "Desktop notify when approval is needed",
         "auto_git_backup_on_done": "Auto commit and push when project completes",
@@ -179,1119 +256,170 @@ UI_TEXT = {
         "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
         "app_already_open": "Codex LongRunner is already open. Keep only one window."
     },
-    "zh": {
-        "window_title": "Codex LongRunner",
-        "language": "语言",
-        "add_project": "新增项目",
-        "remove_project": "移入回收站",
-        "recycle_bin": "回收站",
-        "project_root": "项目根目录（包含 AGENTS.md）",
-        "plan_file": "计划文件（plan.md）",
-        "plan_inline": "计划内容（直接输入）",
-        "preflight_summary": "运行前先总结项目到 AGENTS.md",
-        "session_name": "对话名",
-        "session_number": "对话序号",
-        "threshold": "上下文阈值（%）",
-        "run_mode": "运行模式",
-        "model": "模型",
-        "intelligence": "智能度",
-        "confirm_policy": "确认策略",
-        "project_scope": "项目边界",
-        "network_access": "联网请求",
-        "completion_power_action": "完成后操作",
-        "completion_power_delay": "延迟（分钟）",
-        "notify_on_plan_done": "项目完成时桌面通知",
-        "notify_on_needs_user": "需要用户处理时桌面通知",
-        "auto_git_backup_on_done": "项目完成后自动提交并推送",
-        "simple_mode": "简洁模式",
-        "log_file": "日志文件",
-        "conversation_save_path": "对话记录保存路径",
-        "plan_size_hint": "建议 20 万字以内；太长会增加启动耗时和 token 消耗。",
-        "estimated_time": "???????{value}",
-        "estimate_unknown": "????????",
-        "copy_help": "????",
-        "help_copied": "???",
-        "conversation_output": "对话输出",
-        "conversation_file": "对话记录",
-        "open_conversation": "打开对话记录",
-        "view_plan": "独立窗口查看",
-        "view_conversation": "独立窗口查看",
-        "export_md": "导出MD",
-        "export_txt": "导出TXT",
-        "export_done": "已导出：{path}",
-        "refresh": "刷新",
-        "maximize": "最大化",
-        "restore": "还原",
-        "context_usage": "背景信息占用率：{value}",
-        "context_usage_missing": "未检测到最近数据；运行一次后刷新",
-        "conversation_missing": "还没有对话记录：{path}",
-        "browse": "选择...",
-        "open_log": "打开日志",
-        "create_plan": "创建/打开计划",
-        "run": "运行",
-        "pause_takeover": "暂停接管",
-        "resume_run": "继续执行",
-        "stop": "停止运行",
-        "check_codex": "检查 codex",
-        "help": "帮助",
-        "restore_project": "恢复项目",
-        "empty_recycle_bin": "回收站为空。",
-        "running": "运行中...",
-        "paused": "已暂停接管",
-        "stopping": "当前回合结束后停止...",
-        "idle": "空闲",
-        "running_count": "正在运行：{count}",
-        "pause_all": "全部暂停",
-        "resume_all": "全部继续",
-        "stop_all": "全部停止",
-        "process_manager": "进程管理",
-        "mobile_control": "手机控制",
-        "hide_to_tray": "隐藏到托盘",
-        "tray_hidden": "LongRunner 已在右下角托盘后台运行。",
-        "tray_restore": "打开主页面",
-        "tray_exit": "退出",
-        "mobile_open": "手机控制：{url}",
-        "pause_selected": "暂停勾选",
-        "resume_selected": "继续勾选",
-        "stop_selected": "停止勾选",
-        "close": "关闭",
-        "no_running_projects": "当前没有正在运行的项目。",
-        "select_projects_hint": "勾选要控制的项目；也可以直接使用全部控制。",
-        "status_running": "运行中",
-        "status_paused": "暂停",
-        "status_stopping": "停止中",
-        "codex_ok": "codex CLI 正常",
-        "codex_failed": "codex 调用失败",
-        "error_title": "错误",
-        "log_title": "日志",
-        "codex_title": "codex",
-        "stop_title": "停止",
-        "stop_message": "已收到停止请求。当前 Codex 回合返回后，LongRunner 会彻底停止。",
-        "log_missing": "未找到日志文件：{path}",
-        "missing_agents": "项目目录缺少 AGENTS.md：{path}",
-        "missing_plan": "缺少计划文件：{path}",
-        "plan_created": "已创建计划模板：{path}",
-        "plan_create_failed": "创建计划失败：{err}",
-        "remove_running": "该项目正在运行，请先停止再移入回收站。",
-        "duplicate_running": "该项目已经有 LongRunner 在运行（PID {pid}）。请先停止那次运行。",
-        "process_status": "运行面板：{panels} | CodexLongRunner.exe：{pids}",
-        "current_conversation": "当前对话",
-        "conversation_n": "对话 {n}",
-        "event_prompt": "LongRunner 发出",
-        "event_assistant": "Codex 回复",
-        "event_status": "状态",
-        "event_generic": "事件",
-        "current_step": "当前项",
-        "raw_rollout": "原始 rollout",
-        "plan_template": "- [ ] 写下你要做的第一件事（越具体越好）\n- [ ] 写下第二件事\n- [ ] （可选）写下第三件事\n",
-        "app_already_open": "Codex LongRunner 已经打开。请只保留一个窗口。"
-    },
-    "zh-TW": {
-        "window_title": "Codex LongRunner",
-        "language": "語言",
-        "add_project": "新增項目",
-        "remove_project": "移入回收站",
-        "recycle_bin": "回收站",
-        "project_root": "項目根目錄（包含 AGENTS.md）",
-        "plan_file": "計劃文件（plan.md）",
-        "plan_inline": "計劃內容（直接輸入）",
-        "preflight_summary": "運行前先總結項目到 AGENTS.md",
-        "session_name": "對話名",
-        "session_number": "對話序號",
-        "threshold": "上下文閾值（%）",
-        "run_mode": "運行模式",
-        "model": "模型",
-        "intelligence": "智能度",
-        "confirm_policy": "確認策略",
-        "project_scope": "項目邊界",
-        "network_access": "聯網請求",
-        "log_file": "日誌文件",
-        "conversation_save_path": "對話記錄保存路徑",
-        "plan_size_hint": "建議 20 萬字以內；太長會增加啟動耗時和 token 消耗。",
-        "estimated_time": "???????{value}",
-        "estimate_unknown": "????????",
-        "copy_help": "????",
-        "help_copied": "???",
-        "conversation_output": "對話輸出",
-        "conversation_file": "對話記錄",
-        "open_conversation": "打開對話記錄",
-        "view_plan": "獨立視窗查看",
-        "view_conversation": "獨立視窗查看",
-        "export_md": "匯出MD",
-        "export_txt": "匯出TXT",
-        "export_done": "已匯出：{path}",
-        "refresh": "重新整理",
-        "maximize": "最大化",
-        "restore": "還原",
-        "context_usage": "背景信息佔用率：{value}",
-        "context_usage_missing": "未檢測到最近數據；運行一次後刷新",
-        "conversation_missing": "還沒有對話記錄：{path}",
-        "browse": "選擇...",
-        "open_log": "打開日誌",
-        "create_plan": "創建/打開計劃",
-        "run": "運行",
-        "pause_takeover": "暫停接管",
-        "resume_run": "繼續執行",
-        "stop": "停止運行",
-        "check_codex": "檢查 codex",
-        "help": "幫助",
-        "restore_project": "恢復項目",
-        "empty_recycle_bin": "回收站為空。",
-        "running": "運行中...",
-        "paused": "已暫停接管",
-        "stopping": "當前回合結束後停止...",
-        "idle": "空閒",
-        "running_count": "正在運行：{count}",
-        "pause_all": "全部暫停",
-        "resume_all": "全部繼續",
-        "stop_all": "全部停止",
-        "process_manager": "進程管理",
-        "pause_selected": "暂停勾选",
-        "resume_selected": "继续勾选",
-        "stop_selected": "停止勾选",
-        "close": "關閉",
-        "no_running_projects": "当前没有正在运行的项目。",
-        "select_projects_hint": "勾选要控制的项目；也可以直接使用全部控制。",
-        "status_running": "运行中",
-        "status_paused": "暂停",
-        "status_stopping": "停止中",
-        "codex_ok": "codex CLI 正常",
-        "codex_failed": "codex 调用失败",
-        "error_title": "错误",
-        "log_title": "日志",
-        "codex_title": "codex",
-        "stop_title": "停止",
-        "stop_message": "已收到停止请求。当前 Codex 回合返回后，LongRunner 会彻底停止。",
-        "log_missing": "未找到日志文件：{path}",
-        "missing_agents": "项目目录缺少 AGENTS.md：{path}",
-        "missing_plan": "缺少计划文件：{path}",
-        "plan_created": "已创建计划模板：{path}",
-        "plan_create_failed": "创建计划失败：{err}",
-        "remove_running": "该项目正在运行，请先停止再移入回收站。",
-        "duplicate_running": "该项目已经有 LongRunner 在运行（PID {pid}）。请先停止那次运行。",
-        "process_status": "运行面板：{panels} | CodexLongRunner.exe：{pids}",
-        "current_conversation": "當前對話",
-        "conversation_n": "對話 {n}",
-        "event_prompt": "LongRunner 發出",
-        "event_assistant": "Codex 回覆",
-        "event_status": "狀態",
-        "event_generic": "事件",
-        "current_step": "當前項",
-        "raw_rollout": "原始 rollout",
-        "plan_template": "- [ ] 写下你要做的第一件事（越具体越好）\n- [ ] 写下第二件事\n- [ ] （可选）写下第三件事\n",
-        "app_already_open": "Codex LongRunner 已經打開。請只保留一個窗口。"
-    },
-    "ja": {
-        "window_title": "Codex LongRunner",
-        "language": "言語",
-        "add_project": "プロジェクト追加",
-        "remove_project": "ごみ箱へ移動",
-        "recycle_bin": "ごみ箱",
-        "project_root": "プロジェクトルート（AGENTS.md を含む）",
-        "plan_file": "計画ファイル（plan.md）",
-        "plan_inline": "計画内容（直接入力）",
-        "preflight_summary": "実行前にプロジェクトを AGENTS.md に要約",
-        "session_name": "会話名",
-        "session_number": "会話番号",
-        "threshold": "コンテキスト閾値（%）",
-        "run_mode": "実行モード",
-        "model": "モデル",
-        "intelligence": "知能度",
-        "confirm_policy": "確認ポリシー",
-        "log_file": "ログファイル",
-        "conversation_save_path": "会話記録の保存先",
-        "plan_size_hint": "推奨: 200,000文字以内。長すぎる計画は起動とトークン消費を増やします。",
-        "estimated_time": "?????: {value}",
-        "estimate_unknown": "???????????",
-        "copy_help": "???????",
-        "help_copied": "???????",
-        "conversation_output": "会話出力",
-        "conversation_file": "会話記録",
-        "open_conversation": "会話記録を開く",
-        "view_plan": "別ウィンドウで表示",
-        "view_conversation": "別ウィンドウで表示",
-        "export_md": "MD出力",
-        "export_txt": "TXT出力",
-        "export_done": "出力しました: {path}",
-        "refresh": "更新",
-        "maximize": "最大化",
-        "restore": "元に戻す",
-        "context_usage": "コンテキスト使用率：{value}",
-        "context_usage_missing": "未検出。次回実行後に更新",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "選択...",
-        "open_log": "ログを開く",
-        "create_plan": "plan.md 作成",
-        "run": "実行",
-        "pause_takeover": "引き継ぎ一時停止",
-        "resume_run": "続行",
-        "stop": "実行停止",
-        "check_codex": "codex 確認",
-        "help": "ヘルプ",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "実行中...",
-        "paused": "引き継ぎ待ちで一時停止",
-        "stopping": "現在のターン後に停止...",
-        "idle": "待機中",
-        "running_count": "実行中：{count}",
-        "pause_all": "すべて一時停止",
-        "resume_all": "すべて続行",
-        "stop_all": "すべて停止",
-        "process_manager": "プロセス",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "閉じる",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    },
-    "ko": {
-        "window_title": "Codex LongRunner",
-        "language": "언어",
-        "add_project": "프로젝트 추가",
-        "remove_project": "휴지통으로 이동",
-        "recycle_bin": "휴지통",
-        "project_root": "프로젝트 루트(AGENTS.md 포함)",
-        "plan_file": "계획 파일(plan.md)",
-        "plan_inline": "계획 내용(직접 입력)",
-        "preflight_summary": "실행 전 프로젝트를 AGENTS.md에 요약",
-        "session_name": "대화 이름",
-        "session_number": "대화 번호",
-        "threshold": "컨텍스트 임계값(%)",
-        "run_mode": "실행 모드",
-        "model": "모델",
-        "intelligence": "지능도",
-        "confirm_policy": "확인 정책",
-        "log_file": "로그 파일",
-        "conversation_save_path": "대화 기록 저장 경로",
-        "plan_size_hint": "권장: 200,000자 이하. 너무 긴 계획은 시작과 토큰 사용을 늘립니다.",
-        "estimated_time": "?? ?? ??: {value}",
-        "estimate_unknown": "?? ???? ?? ???",
-        "copy_help": "??? ??",
-        "help_copied": "???",
-        "conversation_output": "대화 출력",
-        "conversation_file": "대화 기록",
-        "open_conversation": "대화 기록 열기",
-        "view_plan": "별도 창에서 보기",
-        "view_conversation": "별도 창에서 보기",
-        "export_md": "MD 내보내기",
-        "export_txt": "TXT 내보내기",
-        "export_done": "내보냄: {path}",
-        "refresh": "새로 고침",
-        "maximize": "최대화",
-        "restore": "복원",
-        "context_usage": "컨텍스트 사용률: {value}",
-        "context_usage_missing": "아직 감지되지 않음; 한 번 실행 후 갱신",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "선택...",
-        "open_log": "로그 열기",
-        "create_plan": "plan.md 만들기",
-        "run": "실행",
-        "pause_takeover": "인수 일시 중지",
-        "resume_run": "계속 실행",
-        "stop": "실행 중지",
-        "check_codex": "codex 확인",
-        "help": "도움말",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "실행 중...",
-        "paused": "인수 대기 중 일시 중지",
-        "stopping": "현재 턴 후 중지...",
-        "idle": "대기",
-        "running_count": "실행 중: {count}",
-        "pause_all": "모두 일시 중지",
-        "resume_all": "모두 계속",
-        "stop_all": "모두 중지",
-        "process_manager": "프로세스",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "닫기",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    },
-    "fr": {
-        "window_title": "Codex LongRunner",
-        "language": "Langue",
-        "add_project": "Ajouter un projet",
-        "remove_project": "Mettre à la corbeille",
-        "recycle_bin": "Corbeille",
-        "project_root": "Racine du projet (contient AGENTS.md)",
-        "plan_file": "Fichier de plan (plan.md)",
-        "plan_inline": "Plan (saisie directe)",
-        "preflight_summary": "Résumer le projet dans AGENTS.md avant exécution",
-        "session_name": "Nom de conversation",
-        "session_number": "Numéro de conversation",
-        "threshold": "Seuil de contexte (%)",
-        "run_mode": "Mode d’exécution",
-        "model": "Modèle",
-        "intelligence": "Intelligence",
-        "confirm_policy": "Politique de confirmation",
-        "log_file": "Fichier journal",
-        "conversation_save_path": "Chemin d’enregistrement",
-        "plan_size_hint": "Recommandé : moins de 200 000 caractères. Un plan trop long ralentit le démarrage.",
-        "estimated_time": "Fin estim?e : {value}",
-        "estimate_unknown": "selon la complexit? du plan",
-        "copy_help": "Copier l?aide",
-        "help_copied": "Copi?",
-        "conversation_output": "Sortie de conversation",
-        "conversation_file": "Historique de conversation",
-        "open_conversation": "Ouvrir l’historique",
-        "view_plan": "Voir en fenêtre",
-        "view_conversation": "Voir en fenêtre",
-        "export_md": "Exporter MD",
-        "export_txt": "Exporter TXT",
-        "export_done": "Exporté : {path}",
-        "refresh": "Actualiser",
-        "maximize": "Agrandir",
-        "restore": "Restaurer",
-        "context_usage": "Utilisation du contexte : {value}",
-        "context_usage_missing": "non détecté ; lancez une exécution",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "Parcourir...",
-        "open_log": "Ouvrir le journal",
-        "create_plan": "Créer plan.md",
-        "run": "Exécuter",
-        "pause_takeover": "Pause reprise manuelle",
-        "resume_run": "Continuer",
-        "stop": "Arrêter",
-        "check_codex": "Vérifier codex",
-        "help": "Aide",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "En cours...",
-        "paused": "En pause pour reprise",
-        "stopping": "Arrêt après le tour actuel...",
-        "idle": "Inactif",
-        "running_count": "En cours : {count}",
-        "pause_all": "Tout mettre en pause",
-        "resume_all": "Tout continuer",
-        "stop_all": "Tout arrêter",
-        "process_manager": "Processus",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "Fermer",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    },
-    "de": {
-        "window_title": "Codex LongRunner",
-        "language": "Sprache",
-        "add_project": "Projekt hinzufügen",
-        "remove_project": "In Papierkorb verschieben",
-        "recycle_bin": "Papierkorb",
-        "project_root": "Projektwurzel (enthält AGENTS.md)",
-        "plan_file": "Plandatei (plan.md)",
-        "plan_inline": "Planinhalt (direkt eingeben)",
-        "preflight_summary": "Projekt vor dem Lauf in AGENTS.md zusammenfassen",
-        "session_name": "Konversationsname",
-        "session_number": "Konversationsnummer",
-        "threshold": "Kontextschwelle (%)",
-        "run_mode": "Ausführungsmodus",
-        "model": "Modell",
-        "intelligence": "Intelligenz",
-        "confirm_policy": "Bestätigungsrichtlinie",
-        "log_file": "Protokolldatei",
-        "conversation_save_path": "Speicherpfad",
-        "plan_size_hint": "Empfohlen: unter 200.000 Zeichen. Sehr lange Pläne verlangsamen den Start.",
-        "estimated_time": "Gesch?tzte Fertigstellung: {value}",
-        "estimate_unknown": "abh?ngig von der Plan-Komplexit?t",
-        "copy_help": "Hilfe kopieren",
-        "help_copied": "Kopiert",
-        "conversation_output": "Konversationsausgabe",
-        "conversation_file": "Konversationsprotokoll",
-        "open_conversation": "Konversation öffnen",
-        "view_plan": "In Fenster anzeigen",
-        "view_conversation": "In Fenster anzeigen",
-        "export_md": "MD exportieren",
-        "export_txt": "TXT exportieren",
-        "export_done": "Exportiert: {path}",
-        "refresh": "Aktualisieren",
-        "maximize": "Maximieren",
-        "restore": "Wiederherstellen",
-        "context_usage": "Kontextnutzung: {value}",
-        "context_usage_missing": "noch nicht erkannt; einmal ausführen",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "Auswählen...",
-        "open_log": "Protokoll öffnen",
-        "create_plan": "plan.md erstellen",
-        "run": "Starten",
-        "pause_takeover": "Übernahme pausieren",
-        "resume_run": "Fortsetzen",
-        "stop": "Lauf stoppen",
-        "check_codex": "codex prüfen",
-        "help": "Hilfe",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "Läuft...",
-        "paused": "Für Übernahme pausiert",
-        "stopping": "Stoppt nach aktuellem Turn...",
-        "idle": "Bereit",
-        "running_count": "Läuft: {count}",
-        "pause_all": "Alle pausieren",
-        "resume_all": "Alle fortsetzen",
-        "stop_all": "Alle stoppen",
-        "process_manager": "Prozesse",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "Schließen",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    },
-    "es": {
-        "window_title": "Codex LongRunner",
-        "language": "Idioma",
-        "add_project": "Añadir proyecto",
-        "remove_project": "Mover a la papelera",
-        "recycle_bin": "Papelera",
-        "project_root": "Raíz del proyecto (contiene AGENTS.md)",
-        "plan_file": "Archivo de plan (plan.md)",
-        "plan_inline": "Contenido del plan (entrada directa)",
-        "preflight_summary": "Resumir el proyecto en AGENTS.md antes de ejecutar",
-        "session_name": "Nombre de conversación",
-        "session_number": "Número de conversación",
-        "threshold": "Umbral de contexto (%)",
-        "run_mode": "Modo de ejecución",
-        "model": "Modelo",
-        "intelligence": "Inteligencia",
-        "confirm_policy": "Política de confirmación",
-        "log_file": "Archivo de registro",
-        "conversation_save_path": "Ruta de guardado",
-        "plan_size_hint": "Recomendado: menos de 200.000 caracteres. Los planes grandes ralentizan el inicio.",
-        "estimated_time": "Finalizaci?n estimada: {value}",
-        "estimate_unknown": "depende de la complejidad del plan",
-        "copy_help": "Copiar ayuda",
-        "help_copied": "Copiado",
-        "conversation_output": "Salida de conversación",
-        "conversation_file": "Registro de conversación",
-        "open_conversation": "Abrir conversación",
-        "view_plan": "Ver en ventana",
-        "view_conversation": "Ver en ventana",
-        "export_md": "Exportar MD",
-        "export_txt": "Exportar TXT",
-        "export_done": "Exportado: {path}",
-        "refresh": "Actualizar",
-        "maximize": "Maximizar",
-        "restore": "Restaurar",
-        "context_usage": "Uso de contexto: {value}",
-        "context_usage_missing": "aún no detectado; ejecute una vez",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "Elegir...",
-        "open_log": "Abrir registro",
-        "create_plan": "Crear plan.md",
-        "run": "Ejecutar",
-        "pause_takeover": "Pausar para tomar control",
-        "resume_run": "Continuar",
-        "stop": "Detener",
-        "check_codex": "Comprobar codex",
-        "help": "Ayuda",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "Ejecutando...",
-        "paused": "Pausado para control manual",
-        "stopping": "Se detendrá tras el turno actual...",
-        "idle": "Inactivo",
-        "running_count": "Ejecutando: {count}",
-        "pause_all": "Pausar todo",
-        "resume_all": "Continuar todo",
-        "stop_all": "Detener todo",
-        "process_manager": "Procesos",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "Cerrar",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    },
-    "pt": {
-        "window_title": "Codex LongRunner",
-        "language": "Idioma",
-        "add_project": "Adicionar projeto",
-        "remove_project": "Mover para a lixeira",
-        "recycle_bin": "Lixeira",
-        "project_root": "Raiz do projeto (contém AGENTS.md)",
-        "plan_file": "Arquivo de plano (plan.md)",
-        "plan_inline": "Conteúdo do plano (entrada direta)",
-        "preflight_summary": "Resumir o projeto no AGENTS.md antes de executar",
-        "session_name": "Nome da conversa",
-        "session_number": "Número da conversa",
-        "threshold": "Limite de contexto (%)",
-        "run_mode": "Modo de execução",
-        "model": "Modelo",
-        "intelligence": "Inteligência",
-        "confirm_policy": "Política de confirmação",
-        "log_file": "Arquivo de log",
-        "conversation_save_path": "Caminho de salvamento",
-        "plan_size_hint": "Recomendado: menos de 200.000 caracteres. Planos grandes deixam a inicialização lenta.",
-        "estimated_time": "Conclus?o estimada: {value}",
-        "estimate_unknown": "depende da complexidade do plano",
-        "copy_help": "Copiar ajuda",
-        "help_copied": "Copiado",
-        "conversation_output": "Saída da conversa",
-        "conversation_file": "Registro da conversa",
-        "open_conversation": "Abrir conversa",
-        "view_plan": "Ver em janela",
-        "view_conversation": "Ver em janela",
-        "export_md": "Exportar MD",
-        "export_txt": "Exportar TXT",
-        "export_done": "Exportado: {path}",
-        "refresh": "Atualizar",
-        "maximize": "Maximizar",
-        "restore": "Restaurar",
-        "context_usage": "Uso de contexto: {value}",
-        "context_usage_missing": "ainda não detectado; execute uma vez",
-        "context_usage_missing": "aún no detectado; ejecute una vez",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "Escolher...",
-        "open_log": "Abrir log",
-        "create_plan": "Criar plan.md",
-        "run": "Executar",
-        "pause_takeover": "Pausar para assumir",
-        "resume_run": "Continuar",
-        "stop": "Parar execução",
-        "check_codex": "Verificar codex",
-        "help": "Ajuda",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "Executando...",
-        "paused": "Pausado para controle manual",
-        "stopping": "Parando após o turno atual...",
-        "idle": "Ocioso",
-        "running_count": "Executando: {count}",
-        "pause_all": "Pausar tudo",
-        "resume_all": "Continuar tudo",
-        "stop_all": "Parar tudo",
-        "process_manager": "Processos",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "Fechar",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    },
-    "ru": {
-        "window_title": "Codex LongRunner",
-        "language": "Язык",
-        "add_project": "Добавить проект",
-        "remove_project": "В корзину",
-        "recycle_bin": "Корзина",
-        "project_root": "Корень проекта (с AGENTS.md)",
-        "plan_file": "Файл плана (plan.md)",
-        "plan_inline": "План (прямой ввод)",
-        "preflight_summary": "Перед запуском записать сводку проекта в AGENTS.md",
-        "session_name": "Название диалога",
-        "session_number": "Номер диалога",
-        "threshold": "Порог контекста (%)",
-        "run_mode": "Режим запуска",
-        "model": "Модель",
-        "intelligence": "Интеллект",
-        "confirm_policy": "Политика подтверждений",
-        "log_file": "Файл журнала",
-        "conversation_save_path": "Путь сохранения",
-        "plan_size_hint": "Рекомендуется до 200 000 символов. Большие планы замедляют запуск.",
-        "estimated_time": "?????? ??????????: {value}",
-        "estimate_unknown": "??????? ?? ????????? ?????",
-        "copy_help": "?????????? ???????",
-        "help_copied": "???????????",
-        "conversation_output": "Вывод диалога",
-        "conversation_file": "Запись диалога",
-        "open_conversation": "Открыть запись",
-        "view_plan": "Открыть в окне",
-        "view_conversation": "Открыть в окне",
-        "export_md": "Экспорт MD",
-        "export_txt": "Экспорт TXT",
-        "export_done": "Экспортировано: {path}",
-        "refresh": "Обновить",
-        "maximize": "Развернуть",
-        "restore": "Восстановить",
-        "context_usage": "Использование контекста: {value}",
-        "context_usage_missing": "пока не обнаружено; запустите один раз",
-        "conversation_missing": "No conversation record yet: {path}",
-        "browse": "Выбрать...",
-        "open_log": "Открыть журнал",
-        "create_plan": "Создать plan.md",
-        "run": "Запуск",
-        "pause_takeover": "Пауза для ручного управления",
-        "resume_run": "Продолжить",
-        "stop": "Остановить",
-        "check_codex": "Проверить codex",
-        "help": "Справка",
-        "restore_project": "Restore project",
-        "empty_recycle_bin": "Recycle bin is empty.",
-        "running": "Выполняется...",
-        "paused": "Пауза для ручного управления",
-        "stopping": "Остановка после текущего хода...",
-        "idle": "Ожидание",
-        "running_count": "Выполняется: {count}",
-        "pause_all": "Пауза для всех",
-        "resume_all": "Продолжить все",
-        "stop_all": "Остановить все",
-        "process_manager": "Процессы",
-        "pause_selected": "Pause selected",
-        "resume_selected": "Continue selected",
-        "stop_selected": "Stop selected",
-        "close": "Закрыть",
-        "no_running_projects": "No projects are running.",
-        "select_projects_hint": "Select projects to control, or use all controls.",
-        "status_running": "Running",
-        "status_paused": "Paused",
-        "status_stopping": "Stopping",
-        "codex_ok": "codex CLI OK",
-        "codex_failed": "codex failed",
-        "error_title": "Error",
-        "log_title": "Log",
-        "codex_title": "codex",
-        "stop_title": "Stop",
-        "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
-        "log_missing": "Log not found: {path}",
-        "missing_agents": "Missing AGENTS.md in: {path}",
-        "missing_plan": "Missing plan file: {path}",
-        "plan_created": "Created plan template: {path}",
-        "plan_create_failed": "Failed to create plan: {err}",
-        "remove_running": "Project is running; stop it before moving it to the recycle bin.",
-        "duplicate_running": "This project already has LongRunner running (PID {pid}). Stop that run first.",
-        "process_status": "Running panels: {panels} | CodexLongRunner.exe: {pids}",
-        "current_conversation": "Current conversation",
-        "conversation_n": "Conversation {n}",
-        "event_prompt": "LongRunner sent",
-        "event_assistant": "Codex replied",
-        "event_status": "Status",
-        "event_generic": "Event",
-        "current_step": "Current step",
-        "raw_rollout": "Raw rollout",
-        "plan_template": "- [ ] Write the first thing to do (be specific)\n- [ ] Write the second thing\n- [ ] (Optional) Write the third thing\n",
-        "app_already_open": "Codex LongRunner is already open. Keep only one window."
-    }
+    "zh": {},
+    "zh-TW": {},
+    "ja": {},
+    "ko": {},
+    "fr": {},
+    "de": {},
+    "es": {},
+    "pt": {},
+    "ru": {},
 }
 UI_TEXT["zh"].update({
-    "estimated_time": "预计完成时间：{value}",
-    "estimate_unknown": "取决于计划复杂度",
+    "window_title": "Codex LongRunner",
+    "language": "语言",
+    "add_project": "添加项目",
+    "remove_project": "移入回收站",
+    "recycle_bin": "回收站",
+    "project_root": "项目根目录（包含 AGENTS.md）",
+    "plan_file": "计划文件（plan.md）",
+    "plan_inline": "计划内容（可直接输入）",
+    "preflight_summary": "运行前把项目摘要追加到 AGENTS.md",
+    "session_name": "对话名称",
+    "session_name_mode": "对话命名",
+    "session_number": "对话编号",
+    "threshold": "上下文阈值（%）",
+    "run_mode": "运行模式",
+    "model": "模型",
+    "intelligence": "智能度",
+    "confirm_policy": "确认策略",
+    "project_scope": "项目边界",
+    "outside_scope_conflict": "项目边界阻塞外部修改时",
+    "network_access": "联网请求",
+    "global_completion_power_action": "所有项目停下后操作",
+    "global_completion_power_delay": "延迟（分钟）",
+    "notify_on_plan_done": "项目完成时桌面通知",
+    "notify_on_needs_user": "需要批准时桌面通知",
+    "auto_git_backup_on_done": "项目完成后自动提交并推送",
+    "simple_mode": "简洁模式",
+    "log_file": "日志文件",
+    "conversation_save_path": "对话保存路径",
+    "plan_size_hint": "建议少于 200,000 字；过大的计划会拖慢启动并增加 token 使用。",
+    "estimated_time": "预计完成：{value}",
+    "estimate_unknown": "取决于计划",
     "copy_help": "复制帮助",
     "help_copied": "已复制",
+    "conversation_output": "对话输出",
+    "conversation_file": "对话记录",
+    "open_conversation": "打开对话记录",
+    "view_plan": "查看计划",
+    "view_conversation": "查看对话",
+    "export_md": "导出 MD",
+    "export_txt": "导出 TXT",
+    "export_done": "已导出：{path}",
+    "refresh": "刷新",
+    "maximize": "最大化",
+    "restore": "还原",
+    "context_usage": "上下文占用：{value}",
+    "context_usage_missing": "尚未检测；运行一次后刷新",
+    "conversation_missing": "还没有对话记录：{path}",
+    "browse": "浏览...",
+    "open_log": "打开日志",
+    "create_plan": "创建/打开计划",
+    "run": "运行",
+    "pause_takeover": "暂停接管",
+    "resume_run": "继续",
+    "stop": "停止运行",
+    "check_codex": "检查 codex",
+    "help": "帮助",
+    "restore_project": "恢复项目",
+    "empty_recycle_bin": "回收站为空。",
+    "running": "运行中...",
+    "paused": "已暂停接管",
+    "stopping": "当前轮结束后停止...",
+    "idle": "空闲",
+    "running_count": "运行中：{count}",
+    "pause_all": "全部暂停",
+    "resume_all": "全部继续",
+    "stop_all": "全部停止",
+    "process_manager": "进程管理",
+    "mobile_control": "手机控制",
+    "hide_to_tray": "隐藏到托盘",
+    "tray_hidden": "LongRunner 正在托盘运行。",
+    "tray_restore": "恢复窗口",
+    "tray_exit": "退出",
+    "mobile_open": "手机控制：{url}",
+    "pause_selected": "暂停所选",
+    "resume_selected": "继续所选",
+    "stop_selected": "停止所选",
+    "close": "关闭",
+    "no_running_projects": "当前没有正在运行的项目。",
+    "select_projects_hint": "选择要控制的项目，或使用全部控制。",
+    "status_running": "运行中",
+    "status_paused": "已暂停",
+    "status_stopping": "停止中",
+    "codex_ok": "codex CLI 正常",
+    "codex_failed": "codex 检查失败",
+    "error_title": "错误",
+    "log_title": "日志",
+    "codex_title": "codex",
+    "stop_title": "停止",
+    "stop_message": "已请求停止。LongRunner 会在当前 Codex 调用返回后停止。",
+    "log_missing": "找不到日志：{path}",
+    "missing_agents": "缺少 AGENTS.md：{path}",
+    "missing_plan": "缺少计划文件：{path}",
+    "plan_created": "已创建计划模板：{path}",
+    "plan_create_failed": "创建计划失败：{err}",
+    "remove_running": "项目正在运行，请先停止再移入回收站。",
+    "duplicate_running": "该项目已有 LongRunner 正在运行（PID {pid}）。请先停止该运行。",
+    "process_status": "运行面板：{panels} | CodexLongRunner.exe：{pids}",
+    "current_conversation": "当前对话",
+    "conversation_n": "对话 {n}",
+    "event_prompt": "LongRunner 已发送",
+    "event_assistant": "Codex 已回复",
+    "event_status": "状态",
+    "event_generic": "事件",
+    "current_step": "当前项",
+    "raw_rollout": "原始 rollout",
+    "plan_template": "- [ ] 写下第一件要做的事（具体一点）\n- [ ] 写下第二件事\n- [ ] （可选）写下第三件事\n",
+    "app_already_open": "Codex LongRunner 已经打开，请只保留一个窗口。"
 })
-UI_TEXT["zh-TW"].update({
-    "estimated_time": "預計完成時間：{value}",
-    "estimate_unknown": "取決於計劃複雜度",
-    "copy_help": "複製幫助",
-    "help_copied": "已複製",
-})
-UI_TEXT["ja"].update({
-    "estimated_time": "完了見込み: {value}",
-    "estimate_unknown": "計画の複雑さによります",
-    "copy_help": "ヘルプをコピー",
-    "help_copied": "コピーしました",
-})
-UI_TEXT["ko"].update({
-    "estimated_time": "예상 완료 시간: {value}",
-    "estimate_unknown": "계획 복잡도에 따라 달라짐",
-    "copy_help": "도움말 복사",
-    "help_copied": "복사됨",
-})
-UI_TEXT["fr"].update({
-    "estimated_time": "Fin estimée : {value}",
-    "estimate_unknown": "selon la complexité du plan",
-    "copy_help": "Copier l’aide",
-    "help_copied": "Copié",
-})
-UI_TEXT["de"].update({
-    "estimated_time": "Geschätzte Fertigstellung: {value}",
-    "estimate_unknown": "abhängig von der Plan-Komplexität",
-    "copy_help": "Hilfe kopieren",
-    "help_copied": "Kopiert",
-})
-UI_TEXT["es"].update({
-    "estimated_time": "Finalización estimada: {value}",
-    "estimate_unknown": "depende de la complejidad del plan",
-    "copy_help": "Copiar ayuda",
-    "help_copied": "Copiado",
-})
-UI_TEXT["pt"].update({
-    "estimated_time": "Conclusão estimada: {value}",
-    "estimate_unknown": "depende da complexidade do plano",
-    "copy_help": "Copiar ajuda",
-    "help_copied": "Copiado",
-})
-UI_TEXT["ru"].update({
-    "estimated_time": "Оценка завершения: {value}",
-    "estimate_unknown": "зависит от сложности плана",
-    "copy_help": "Копировать справку",
-    "help_copied": "Скопировано",
-})
+UI_TEXT["zh-TW"].update(UI_TEXT["zh"])
 RUN_MODE_LABELS = {
-    "background": {
-        "en": "Background mode",
-        "zh": "后台模式",
-        "zh-TW": "後台模式",
-        "ja": "バックグラウンドモード",
-        "ko": "백그라운드 모드",
-        "fr": "Mode arrière-plan",
-        "de": "Hintergrundmodus",
-        "es": "Modo en segundo plano",
-        "pt": "Modo em segundo plano",
-        "ru": "Фоновый режим"
-    },
-    "desktop": {
-        "en": "Codex Desktop visible mode",
-        "zh": "Codex Desktop 可视模式",
-        "zh-TW": "Codex Desktop 可視模式",
-        "ja": "Codex Desktop 表示モード",
-        "ko": "Codex Desktop 표시 모드",
-        "fr": "Mode Codex Desktop visible",
-        "de": "Codex Desktop Sichtmodus",
-        "es": "Modo visible de Codex Desktop",
-        "pt": "Modo visível do Codex Desktop",
-        "ru": "Видимый режим Codex Desktop"
-    },
-    "ui": {
-        "en": "Windows UI driver mode",
-        "zh": "Windows UI 驱动模式",
-        "zh-TW": "Windows UI 驅動模式",
-        "ja": "Windows UI ドライバーモード",
-        "ko": "Windows UI 드라이버 모드",
-        "fr": "Mode pilote UI Windows",
-        "de": "Windows-UI-Steuerungsmodus",
-        "es": "Modo controlador UI de Windows",
-        "pt": "Modo driver de UI do Windows",
-        "ru": "Режим управления Windows UI"
-    }
+    "background": {"en": "Background mode", "zh": "后台模式", "zh-TW": "後台模式"},
+    "desktop": {"en": "Codex Desktop visible mode", "zh": "Codex Desktop 可视模式", "zh-TW": "Codex Desktop 可視模式"},
+    "ui": {"en": "Windows UI driver mode", "zh": "Windows UI 驱动模式", "zh-TW": "Windows UI 驅動模式"},
 }
+
 CONFIRM_POLICY_LABELS = {
-    "auto_continue": {
-        "en": "Auto continue unless high risk",
-        "zh": "一般不确认，高风险才暂停",
-        "zh-TW": "一般不確認，高風險才暫停",
-        "ja": "高リスク以外は自動続行",
-        "ko": "고위험이 아니면 자동 계속",
-        "fr": "Continuer sauf risque élevé",
-        "de": "Automatisch weiter außer bei hohem Risiko",
-        "es": "Continuar salvo alto riesgo",
-        "pt": "Continuar salvo alto risco",
-        "ru": "Продолжать, кроме высокого риска"
-    },
-    "pause": {
-        "en": "Pause when confirmation is needed",
-        "zh": "需要确认时暂停",
-        "zh-TW": "需要確認時暫停",
-        "ja": "確認が必要なら一時停止",
-        "ko": "확인이 필요하면 일시 중지",
-        "fr": "Pause si confirmation requise",
-        "de": "Pausieren, wenn Bestätigung nötig ist",
-        "es": "Pausar si requiere confirmación",
-        "pt": "Pausar se precisar confirmação",
-        "ru": "Пауза при необходимости подтверждения"
-    },
-    "no_interrupt": {
-        "en": "Do not interrupt; current project root only",
-        "zh": "计划完成前完全不打扰（仅限当前项目根目录）",
-        "zh-TW": "計劃完成前完全不打擾（僅限當前項目根目錄）",
-        "ja": "計画完了まで中断しない（確認を飛ばすリスク）",
-        "ko": "계획 완료 전까지 중단하지 않음(확인을 건너뛸 위험)",
-        "fr": "Ne pas interrompre avant la fin (risque de confirmations ignorées)",
-        "de": "Bis Planende nicht unterbrechen (Bestätigungen können übersprungen werden)",
-        "es": "No interrumpir hasta terminar (puede omitir confirmaciones)",
-        "pt": "Não interromper até concluir (pode pular confirmações)",
-        "ru": "Не прерывать до конца плана (риск пропуска подтверждений)"
-    }
+    "auto_continue": {"en": "Auto continue unless high risk", "zh": "一般不确认，高风险才暂停", "zh-TW": "一般不確認，高風險才暫停"},
+    "pause": {"en": "Pause when confirmation is needed", "zh": "需要确认时暂停", "zh-TW": "需要確認時暫停"},
+    "no_interrupt": {"en": "Do not interrupt; current project root only", "zh": "计划完成前完全不打扰", "zh-TW": "計劃完成前完全不打擾"},
 }
+
 PROJECT_SCOPE_LABELS = {
-    "outside_readonly": {
-        "en": "Outside projects: read only",
-        "zh": "项目外：可读取，禁止改动",
-        "zh-TW": "項目外：可讀取，禁止改動",
-    },
-    "outside_readwrite": {
-        "en": "Outside projects: read and modify",
-        "zh": "项目外：可读可改",
-        "zh-TW": "項目外：可讀可改",
-    },
-    "project_only": {
-        "en": "Outside projects: no read or modify",
-        "zh": "项目外：禁止读取和改动",
-        "zh-TW": "項目外：禁止讀取和改動",
-    },
+    "outside_readonly": {"en": "Outside projects: read only", "zh": "项目外：只读", "zh-TW": "項目外：只讀"},
+    "outside_readwrite": {"en": "Outside projects: read and modify", "zh": "项目外：可读可改", "zh-TW": "項目外：可讀可改"},
+    "project_only": {"en": "Outside projects: no read or modify", "zh": "项目外：禁止读改", "zh-TW": "項目外：禁止讀改"},
 }
+
+OUTSIDE_SCOPE_CONFLICT_LABELS = {
+    "pause": {"en": "Pause and wait for approval", "zh": "暂停并等待我处理", "zh-TW": "暫停並等待我處理"},
+    "defer": {"en": "Skip this item and continue later items", "zh": "跳过当前项，继续后续项", "zh-TW": "跳過當前項，繼續後續項"},
+}
+
+SESSION_NAME_MODE_LABELS = {
+    "manual": {"en": "Use custom conversation name", "zh": "使用自定义对话名", "zh-TW": "使用自定義對話名"},
+    "project_time": {"en": "Project folder + created time", "zh": "项目目录名 + 创建时间", "zh-TW": "項目目錄名 + 建立時間"},
+}
+
 NETWORK_ACCESS_LABELS = {
-    "network_disabled": {
-        "en": "Network disabled",
-        "zh": "禁止联网请求",
-        "zh-TW": "禁止聯網請求",
-        "ja": "ネットワーク無効",
-        "ko": "네트워크 비활성화",
-        "fr": "Réseau désactivé",
-        "de": "Netzwerk deaktiviert",
-        "es": "Red desactivada",
-        "pt": "Rede desativada",
-        "ru": "Сеть отключена",
-    },
-    "network_enabled": {
-        "en": "Network allowed",
-        "zh": "允许联网请求",
-        "zh-TW": "允許聯網請求",
-        "ja": "ネットワーク許可",
-        "ko": "네트워크 허용",
-        "fr": "Réseau autorisé",
-        "de": "Netzwerk erlaubt",
-        "es": "Red permitida",
-        "pt": "Rede permitida",
-        "ru": "Сеть разрешена",
-    },
+    "network_disabled": {"en": "Network disabled", "zh": "禁止联网请求", "zh-TW": "禁止聯網請求"},
+    "network_enabled": {"en": "Network allowed", "zh": "允许联网请求", "zh-TW": "允許聯網請求"},
 }
+
 EFFORT_LABELS = {
-    "low": {
-        "en": "Low",
-        "zh": "低",
-        "zh-TW": "低",
-        "ja": "低",
-        "ko": "낮음",
-        "fr": "Faible",
-        "de": "Niedrig",
-        "es": "Baja",
-        "pt": "Baixa",
-        "ru": "Низкий"
-    },
-    "medium": {
-        "en": "Medium",
-        "zh": "中",
-        "zh-TW": "中",
-        "ja": "中",
-        "ko": "중간",
-        "fr": "Moyen",
-        "de": "Mittel",
-        "es": "Media",
-        "pt": "Média",
-        "ru": "Средний"
-    },
-    "high": {
-        "en": "High",
-        "zh": "高",
-        "zh-TW": "高",
-        "ja": "高",
-        "ko": "높음",
-        "fr": "Élevé",
-        "de": "Hoch",
-        "es": "Alta",
-        "pt": "Alta",
-        "ru": "Высокий"
-    },
-    "xhigh": {
-        "en": "Extra high",
-        "zh": "超高",
-        "zh-TW": "超高",
-        "ja": "最高",
-        "ko": "매우 높음",
-        "fr": "Très élevé",
-        "de": "Sehr hoch",
-        "es": "Muy alta",
-        "pt": "Muito alta",
-        "ru": "Очень высокий"
-    }
+    "low": {"en": "Low", "zh": "低", "zh-TW": "低"},
+    "medium": {"en": "Medium", "zh": "中", "zh-TW": "中"},
+    "high": {"en": "High", "zh": "高", "zh-TW": "高"},
+    "xhigh": {"en": "Very high", "zh": "很高", "zh-TW": "很高"},
 }
 
-def _normalize_run_mode(value: object) -> str:
-    mode = str(value or "").strip()
-    return mode if mode in RUN_MODE_VALUES else "background"
-
-
-def _normalize_confirm_policy(value: object) -> str:
-    policy = str(value or "").strip()
-    return policy if policy in CONFIRM_POLICY_VALUES else DEFAULT_CONFIRM_POLICY
-
-
-def _normalize_project_scope(value: object) -> str:
-    scope = str(value or "").strip()
-    return scope if scope in PROJECT_SCOPE_VALUES else "outside_readonly"
-
-
-def _normalize_network_access(value: object) -> str:
-    access = str(value or "").strip()
-    return access if access in NETWORK_ACCESS_VALUES else DEFAULT_NETWORK_ACCESS
-
-
-COMPLETION_POWER_ACTION_VALUES = ("none", "sleep", "shutdown")
 COMPLETION_POWER_ACTION_LABELS = {
-    "none": {
-        "en": "Do nothing",
-        "zh": "不操作",
-    },
-    "sleep": {
-        "en": "Sleep computer",
-        "zh": "电脑睡眠",
-    },
-    "shutdown": {
-        "en": "Shut down computer",
-        "zh": "电脑关机",
-    },
+    "none": {"en": "Do nothing", "zh": "不操作", "zh-TW": "不操作"},
+    "sleep": {"en": "Sleep computer", "zh": "睡眠电脑", "zh-TW": "睡眠電腦"},
+    "shutdown": {"en": "Shut down computer", "zh": "关闭电脑", "zh-TW": "關閉電腦"},
 }
 
 
@@ -1359,6 +487,8 @@ class _WindowsTrayIcon:
     WM_DESTROY = 0x0002
     WM_LBUTTONUP = 0x0202
     WM_RBUTTONUP = 0x0205
+    MIIM_ID = 0x00000002
+    MIIM_STRING = 0x00000040
     MF_STRING = 0x0000
     MF_SEPARATOR = 0x0800
     TPM_LEFTALIGN = 0x0000
@@ -1418,7 +548,7 @@ class _WindowsTrayIcon:
         self.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         self.user32.PostMessageW.restype = wintypes.BOOL
         self.user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        self.user32.DefWindowProcW.restype = wintypes.LRESULT
+        self.user32.DefWindowProcW.restype = LRESULT
         self.user32.LoadImageW.argtypes = [
             wintypes.HINSTANCE,
             wintypes.LPCWSTR,
@@ -1435,7 +565,26 @@ class _WindowsTrayIcon:
         self.shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
         self.shell32.Shell_NotifyIconW.restype = wintypes.BOOL
         self.user32.CreatePopupMenu.restype = wintypes.HMENU
+        self.user32.InsertMenuItemW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.BOOL, ctypes.c_void_p]
+        self.user32.InsertMenuItemW.restype = wintypes.BOOL
+        self.user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        self.user32.DestroyMenu.restype = wintypes.BOOL
+        self.user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        self.user32.GetCursorPos.restype = wintypes.BOOL
+        self.user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        self.user32.SetForegroundWindow.restype = wintypes.BOOL
         self.user32.TrackPopupMenu.restype = wintypes.UINT
+        self.user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            ctypes.c_void_p,
+        ]
+        self.user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        self.user32.PostQuitMessage.restype = None
 
     def start(self) -> None:
         if self._running:
@@ -1491,7 +640,7 @@ class _WindowsTrayIcon:
     def _thread_main(self) -> None:
         try:
             self._wndproc_ref = ctypes.WINFUNCTYPE(
-                wintypes.LRESULT,
+                LRESULT,
                 wintypes.HWND,
                 wintypes.UINT,
                 wintypes.WPARAM,
@@ -1506,7 +655,7 @@ class _WindowsTrayIcon:
                     ("cbWndExtra", ctypes.c_int),
                     ("hInstance", wintypes.HINSTANCE),
                     ("hIcon", wintypes.HICON),
-                    ("hCursor", wintypes.HCURSOR),
+                    ("hCursor", HCURSOR),
                     ("hbrBackground", wintypes.HBRUSH),
                     ("lpszMenuName", wintypes.LPCWSTR),
                     ("lpszClassName", wintypes.LPCWSTR),
@@ -1585,15 +734,17 @@ class _WindowsTrayIcon:
         exit_buf = ctypes.create_unicode_buffer(exit_text)
         item = _TrayMenuItem()
         item.cbSize = ctypes.sizeof(_TrayMenuItem)
-        item.fMask = 0x00000040
+        item.fMask = self.MIIM_ID | self.MIIM_STRING
         item.wID = self.ID_RESTORE
         item.dwTypeData = ctypes.cast(restore_buf, wintypes.LPWSTR)
+        item.cch = len(restore_text)
         self.user32.InsertMenuItemW(menu, 0, True, ctypes.byref(item))
         item2 = _TrayMenuItem()
         item2.cbSize = ctypes.sizeof(_TrayMenuItem)
-        item2.fMask = 0x00000040
+        item2.fMask = self.MIIM_ID | self.MIIM_STRING
         item2.wID = self.ID_EXIT
         item2.dwTypeData = ctypes.cast(exit_buf, wintypes.LPWSTR)
+        item2.cch = len(exit_text)
         self.user32.InsertMenuItemW(menu, 1, True, ctypes.byref(item2))
         point = wintypes.POINT()
         self.user32.GetCursorPos(ctypes.byref(point))
@@ -1646,6 +797,36 @@ def _restore_existing_app_window() -> bool:
 def _normalize_completion_power_action(value: object) -> str:
     action = str(value or "").strip()
     return action if action in COMPLETION_POWER_ACTION_VALUES else DEFAULT_COMPLETION_POWER_ACTION
+
+
+def _normalize_session_name_mode(value: object) -> str:
+    mode = str(value or "").strip()
+    return mode if mode in SESSION_NAME_MODE_VALUES else DEFAULT_SESSION_NAME_MODE
+
+
+def _normalize_run_mode(value: object) -> str:
+    mode = str(value or "").strip()
+    return mode if mode in RUN_MODE_VALUES else DEFAULT_RUN_MODE
+
+
+def _normalize_confirm_policy(value: object) -> str:
+    policy = str(value or "").strip()
+    return policy if policy in CONFIRM_POLICY_VALUES else DEFAULT_CONFIRM_POLICY
+
+
+def _normalize_project_scope(value: object) -> str:
+    scope = str(value or "").strip()
+    return scope if scope in PROJECT_SCOPE_VALUES else DEFAULT_PROJECT_SCOPE
+
+
+def _normalize_outside_scope_conflict(value: object) -> str:
+    mode = str(value or "").strip()
+    return mode if mode in OUTSIDE_SCOPE_CONFLICT_VALUES else DEFAULT_OUTSIDE_SCOPE_CONFLICT
+
+
+def _normalize_network_access(value: object) -> str:
+    access = str(value or "").strip()
+    return access if access in NETWORK_ACCESS_VALUES else DEFAULT_NETWORK_ACCESS
 
 
 def _normalize_effort(value: object) -> str:
@@ -1749,6 +930,17 @@ def _append_gui_log(log_path: Path, msg: str) -> None:
         pass
 
 
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}小时{minutes}分{secs}秒"
+    if minutes:
+        return f"{minutes}分{secs}秒"
+    return f"{secs}秒"
+
+
 def _lock_payload(project: Path, status: str) -> bytes:
     payload = {
         "pid": os.getpid(),
@@ -1817,6 +1009,16 @@ def _acquire_app_lock(settings_path: Path) -> object | None:
         return None
 
 
+def _read_app_lock_pid(settings_path: Path) -> int | None:
+    lock_path = settings_path.parent / "app.lock"
+    try:
+        text = lock_path.read_text(encoding="ascii", errors="ignore").strip()
+        pid = int(text) if text else 0
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
 def _restore_request_path(settings_path: Path) -> Path:
     return settings_path.parent / "restore.request"
 
@@ -1828,6 +1030,277 @@ def _write_restore_request(settings_path: Path) -> None:
         path.write_text(str(time.time()), encoding="utf-8")
     except Exception:
         pass
+
+
+def _format_project_time_session_name(project_root: str) -> str:
+    try:
+        base = Path(project_root).name.strip() or "Project"
+    except Exception:
+        base = "Project"
+    ts = time.strftime("%Y %m-%d-%H:%M")
+    return f"{base} {ts}"
+
+
+def _checked_label(text: str, enabled: bool) -> str:
+    return f"{'[x]' if enabled else '[ ]'} {text}"
+
+
+def _plan_progress_text(plan_text: str) -> str:
+    done = 0
+    pending = 0
+    for line in (plan_text or "").splitlines():
+        if re.match(r"^\s*-\s*\[[xX]\]\s+", line):
+            done += 1
+        elif re.match(r"^\s*-\s*\[\s*\]\s+", line):
+            pending += 1
+    total = done + pending
+    if total <= 0:
+        return "0% (0/0)"
+    pct = round((done / total) * 100, 1)
+    return f"{pct}% ({done}/{total})"
+
+
+def _file_signature(path: Path) -> str:
+    try:
+        stat = path.stat()
+        return f"{path}|{stat.st_mtime_ns}|{stat.st_size}"
+    except Exception:
+        return f"{path}|missing"
+
+
+def _read_tail_text_from_path(path: Path, max_bytes: int) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - max_bytes))
+            return handle.read(max_bytes).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _conversation_event_title(lang: str, event: str) -> str:
+    text = UI_TEXT.get(lang, UI_TEXT["en"])
+    fallback = UI_TEXT["en"]
+    return {
+        "prompt": text.get("event_prompt") or fallback.get("event_prompt") or "Prompt",
+        "assistant": text.get("event_assistant") or fallback.get("event_assistant") or "Assistant",
+        "status": text.get("event_status") or fallback.get("event_status") or "Status",
+    }.get(event, event or text.get("event_generic") or fallback.get("event_generic") or "Event")
+
+
+def _parse_conversation_events_from_tail(path: Path) -> tuple[str, list[dict]]:
+    signature = _file_signature(path)
+    if "|missing" in signature:
+        return signature, []
+    raw = _read_tail_text_from_path(path, CONVERSATION_EVENT_TAIL_BYTES)
+    if not raw:
+        return signature, []
+    event_lines: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("<!-- LONGRUNNER_EVENT ") or line.startswith("{"):
+            event_lines.append(line)
+    events: list[dict] = []
+    for line in event_lines[-CONVERSATION_RENDER_MAX_EVENTS:]:
+        try:
+            if line.startswith("<!-- LONGRUNNER_EVENT ") and line.endswith(" -->"):
+                line = line[len("<!-- LONGRUNNER_EVENT "):-len(" -->")]
+            item = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+    return signature, events
+
+
+def _parse_conversation_event_lines(raw: str) -> list[dict]:
+    event_lines: list[str] = []
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("<!-- LONGRUNNER_EVENT ") or line.startswith("{"):
+            event_lines.append(line)
+    events: list[dict] = []
+    for line in event_lines:
+        try:
+            if line.startswith("<!-- LONGRUNNER_EVENT ") and line.endswith(" -->"):
+                line = line[len("<!-- LONGRUNNER_EVENT "):-len(" -->")]
+            item = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+    return events
+
+
+def _read_conversation_events_incremental(path: Path, state: dict[str, object]) -> tuple[str, list[dict], dict[str, object]]:
+    signature = _file_signature(path)
+    if "|missing" in signature:
+        return signature, [], {"path": str(path), "offset": 0, "events": [], "partial": ""}
+    try:
+        stat = path.stat()
+        size = int(stat.st_size)
+    except Exception:
+        return signature, [], {"path": str(path), "offset": 0, "events": [], "partial": ""}
+
+    previous_path = str(state.get("path") or "")
+    previous_offset = int(state.get("offset") or 0)
+    previous_events = list(state.get("events") or [])
+    previous_partial = str(state.get("partial") or "")
+    reset = previous_path != str(path) or previous_offset <= 0 or size < previous_offset
+    read_from = previous_offset
+    max_bytes = CONVERSATION_INCREMENTAL_MAX_READ_BYTES
+    if reset or (size - previous_offset) > max_bytes:
+        read_from = max(0, size - CONVERSATION_EVENT_TAIL_BYTES)
+        previous_events = []
+        previous_partial = ""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(read_from)
+            raw_bytes = handle.read(max_bytes)
+    except Exception:
+        return signature, previous_events[-CONVERSATION_RENDER_MAX_EVENTS:], dict(state)
+
+    raw = raw_bytes.decode("utf-8", errors="replace")
+    combined = previous_partial + raw
+    if combined and not combined.endswith(("\n", "\r")):
+        lines = combined.splitlines()
+        parse_text = "\n".join(lines[:-1])
+        partial = lines[-1] if lines else combined
+    else:
+        parse_text = combined
+        partial = ""
+    new_events = _parse_conversation_event_lines(parse_text)
+    events = (previous_events + new_events)[-CONVERSATION_RENDER_MAX_EVENTS:]
+    next_state = {"path": str(path), "offset": size, "events": events, "partial": partial[-4096:]}
+    return signature, events, next_state
+
+
+def _normalize_context_usage_text_static(text: str) -> str:
+    text = (text or "").strip()
+    if ":" in text:
+        return text.split(":", 1)[1].strip()
+    return text
+
+
+def _render_conversation_events_background(
+    events: list[dict],
+    *,
+    lang: str,
+    current_conversation: str,
+    conversation_n_label: str,
+    current_step_label: str,
+    context_usage_label: str,
+    recycled_titles: set[str],
+) -> tuple[dict[str, str], dict[str, str], str]:
+    blocks_by_key: dict[str, list[str]] = {}
+    title_by_key: dict[str, str] = {"main": current_conversation}
+    context_by_key: dict[str, str] = {}
+    active_key = "main"
+    tail_blocks: list[str] = []
+    for item in events:
+        ts = str(item.get("ts") or "")
+        event = str(item.get("event") or "")
+        marker = str(item.get("marker") or "").strip()
+        if event == "context":
+            text = str(item.get("text") or "").strip()
+            key = str(item.get("thread_id") or "").strip() or active_key
+            if not text:
+                try:
+                    tokens = int(item.get("context_tokens") or -1)
+                    window = int(item.get("context_window") or -1)
+                    if tokens >= 0 and window > 0:
+                        pct = round((tokens / window) * 100, 2)
+                        text = f"{pct}% ({tokens}/{window})"
+                except Exception:
+                    text = ""
+            usage_text = _normalize_context_usage_text_static(text)
+            if usage_text:
+                context_by_key[key] = usage_text
+            continue
+        if event == "thread":
+            thread_id = str(item.get("thread_id") or "").strip()
+            title = str(item.get("title") or item.get("text") or "").strip()
+            active_key = thread_id or title or f"thread-{len(title_by_key) + 1}"
+            title_by_key[active_key] = title or active_key
+            block = f"[{ts}] {item.get('text') or title_by_key[active_key]}"
+            blocks_by_key.setdefault(active_key, []).append(block)
+            tail_blocks.append(block)
+            continue
+        key = str(item.get("thread_id") or "").strip() or active_key
+        title_by_key.setdefault(key, current_conversation if key == "main" else conversation_n_label.format(n=str(len(title_by_key))))
+        event_title = _conversation_event_title(lang, event)
+        suffix = f" [{marker}]" if marker else ""
+        step = str(item.get("step") or "").strip()
+        header = f"[{ts}] {event_title}{suffix}"
+        if step and event != "status":
+            header += f" | {current_step_label}: {step}"
+        text = str(item.get("text") or "").strip()
+        if event == "prompt" and step:
+            text = "LongRunner 已发出继续指令。"
+        block = f"{header}\n{text}" if text else header
+        blocks_by_key.setdefault(key, []).append(block)
+        tail_blocks.append(block)
+    rendered: dict[str, str] = {}
+    context_usage_by_tab: dict[str, str] = {}
+    non_empty_keys = [key for key, blocks in blocks_by_key.items() if blocks]
+    if "main" in blocks_by_key and len(non_empty_keys) == 1:
+        title_by_key[non_empty_keys[0]] = current_conversation
+    for key, blocks in blocks_by_key.items():
+        title = title_by_key.get(key, key)
+        if title[:24] in recycled_titles or title in recycled_titles:
+            continue
+        usage = context_by_key.get(key, "")
+        if usage:
+            context_usage_by_tab[title[:24]] = usage
+            blocks = [context_usage_label.format(value=usage)] + blocks
+        rendered[title] = "\n\n".join(blocks).strip()[-CONVERSATION_RENDER_LIMIT_CHARS:]
+    tail = "\n\n".join(tail_blocks).strip()[-CONVERSATION_RENDER_LIMIT_CHARS:]
+    return rendered, context_usage_by_tab, tail
+
+
+def _text_append_delta(previous: str, current: str) -> str:
+    if not current or current == previous:
+        return ""
+    if not previous:
+        return current
+    if current.startswith(previous):
+        return current[len(previous):]
+    max_overlap = min(len(previous), len(current))
+    for size in range(max_overlap, 0, -1):
+        if previous[-size:] == current[:size]:
+            return current[size:]
+    return ""
+
+
+@dataclass
+class PerfMetric:
+    count: int = 0
+    total_ms: float = 0.0
+    max_ms: float = 0.0
+    over_budget: int = 0
+    last_ms: float = 0.0
+
+    def add(self, elapsed_ms: float, budget_ms: float = UI_TASK_BUDGET_MS) -> None:
+        self.count += 1
+        self.total_ms += elapsed_ms
+        self.max_ms = max(self.max_ms, elapsed_ms)
+        self.last_ms = elapsed_ms
+        if elapsed_ms > budget_ms:
+            self.over_budget += 1
+
+    def summary(self) -> dict[str, object]:
+        average = self.total_ms / self.count if self.count else 0.0
+        return {
+            "count": self.count,
+            "avg_ms": round(average, 2),
+            "max_ms": round(self.max_ms, 2),
+            "last_ms": round(self.last_ms, 2),
+            "over_budget": self.over_budget,
+        }
 
 
 class ProjectPanel:
@@ -1847,12 +1320,16 @@ class ProjectPanel:
 
         self.project_var = tk.StringVar(value=str(initial.get("project_root") or Path.cwd()))
         self.plan_var = tk.StringVar(value=str(initial.get("plan_file") or "plan.md"))
+        self.session_name_mode_var = tk.StringVar(value=_normalize_session_name_mode(initial.get("session_name_mode") or DEFAULT_SESSION_NAME_MODE))
         default_session_name = str(initial.get("session_name") or "").strip()
         if not default_session_name:
-            try:
-                default_session_name = Path(self.project_var.get()).name
-            except Exception:
-                default_session_name = "Project"
+            if self.session_name_mode_var.get() == "project_time":
+                default_session_name = _format_project_time_session_name(self.project_var.get())
+            else:
+                try:
+                    default_session_name = Path(self.project_var.get()).name
+                except Exception:
+                    default_session_name = "Project"
         self.session_name_var = tk.StringVar(value=default_session_name)
         self.session_number_var = tk.IntVar(value=max(1, int(initial.get("session_number") or 1)))
         self.threshold_var = tk.IntVar(value=max(10, min(95, int(initial.get("threshold_pct") or DEFAULT_THRESHOLD_PCT))))
@@ -1864,20 +1341,40 @@ class ProjectPanel:
         self.effort_var = tk.StringVar(value=_normalize_effort(initial.get("effort")))
         self.confirm_policy_var = tk.StringVar(value=_normalize_confirm_policy(initial.get("confirm_policy") or DEFAULT_CONFIRM_POLICY))
         self.project_scope_var = tk.StringVar(value=_normalize_project_scope(initial.get("project_scope")))
+        self.outside_scope_conflict_var = tk.StringVar(value=_normalize_outside_scope_conflict(initial.get("outside_scope_conflict") or DEFAULT_OUTSIDE_SCOPE_CONFLICT))
         self.network_access_var = tk.StringVar(value=_normalize_network_access(initial.get("network_access") or DEFAULT_NETWORK_ACCESS))
         self.simple_mode_var = tk.BooleanVar(value=bool(initial.get("simple_mode", DEFAULT_SIMPLE_MODE)))
-        self.completion_power_action_var = tk.StringVar(value=_normalize_completion_power_action(initial.get("completion_power_action")))
-        self.completion_power_delay_var = tk.IntVar(value=max(0, int(initial.get("completion_power_delay_minutes") or DEFAULT_COMPLETION_POWER_DELAY_MINUTES)))
         self.notify_on_plan_done_var = tk.BooleanVar(value=bool(initial.get("notify_on_plan_done", DEFAULT_NOTIFY_ON_PLAN_DONE)))
         self.notify_on_needs_user_var = tk.BooleanVar(value=bool(initial.get("notify_on_needs_user", DEFAULT_NOTIFY_ON_NEEDS_USER)))
         self.auto_git_backup_on_done_var = tk.BooleanVar(value=bool(initial.get("auto_git_backup_on_done", DEFAULT_AUTO_GIT_BACKUP_ON_DONE)))
+        self.fast_mode_var = tk.BooleanVar(value=bool(initial.get("fast_mode", DEFAULT_FAST_MODE)))
         self.plan_inline_default = str(initial.get("plan_inline") or "").replace("\r\n", "\n")
         self.context_usage_value_var = tk.StringVar(value="-")
         self.context_usage_var = tk.StringVar(value="")
         self.estimated_time_var = tk.StringVar(value="")
         self.conversation_path_var = tk.StringVar(value="")
+        self.plan_progress_var = tk.StringVar(value="")
         self.context_usage_by_tab: dict[str, str] = {}
+        recycled_titles = initial.get("conversation_recycled_titles")
+        self.conversation_recycled_titles: set[str] = set(recycled_titles if isinstance(recycled_titles, list) else [])
         self._last_conversation_signature = ""
+        self._conversation_events_cache_signature = ""
+        self._conversation_events_cache: list[dict] = []
+        self._conversation_render_cache_signature = ""
+        self._conversation_render_cache: dict[str, str] = {}
+        self._conversation_file_text_cache_signature = ""
+        self._conversation_file_text_cache = ""
+        self._conversation_widget_signatures: dict[str, str] = {}
+        self._conversation_widget_text_cache: dict[str, str] = {}
+        self._conversation_reader_state: dict[str, object] = {}
+        self._conversation_reader_lock = threading.Lock()
+        self._last_plan_progress_signature = ""
+        self._last_plan_progress_at = 0.0
+        self._plan_progress_refresh_pending = False
+        self._conversation_refresh_pending = False
+        self._conversation_refresh_requested = False
+        self._lazy_dirty = True
+        self._last_visible_refresh_at = 0.0
         self._advanced_widgets: list[tk.Widget] = []
 
         self.content.bind("<Configure>", self._update_scrollregion)
@@ -1898,6 +1395,7 @@ class ProjectPanel:
         return {
             "project_root": self.project_var.get().strip(),
             "plan_file": self.plan_var.get().strip() or "plan.md",
+            "session_name_mode": _normalize_session_name_mode(self.session_name_mode_var.get()),
             "session_name": self.session_name_var.get().strip(),
             "session_number": int(self.session_number_var.get() or 1),
             "threshold_pct": int(self.threshold_var.get() or DEFAULT_THRESHOLD_PCT),
@@ -1909,13 +1407,14 @@ class ProjectPanel:
             "effort": _normalize_effort(self.effort_var.get()),
             "confirm_policy": _normalize_confirm_policy(self.confirm_policy_var.get()),
             "project_scope": _normalize_project_scope(self.project_scope_var.get()),
+            "outside_scope_conflict": _normalize_outside_scope_conflict(self.outside_scope_conflict_var.get()),
             "network_access": _normalize_network_access(self.network_access_var.get()),
             "simple_mode": bool(self.simple_mode_var.get()),
-            "completion_power_action": _normalize_completion_power_action(self.completion_power_action_var.get()),
-            "completion_power_delay_minutes": int(self.completion_power_delay_var.get() or 0),
             "notify_on_plan_done": bool(self.notify_on_plan_done_var.get()),
             "notify_on_needs_user": bool(self.notify_on_needs_user_var.get()),
             "auto_git_backup_on_done": bool(self.auto_git_backup_on_done_var.get()),
+            "fast_mode": bool(self.fast_mode_var.get()),
+            "conversation_recycled_titles": sorted(self.conversation_recycled_titles),
             "plan_inline": self.plan_inline_text.get("1.0", "end").strip().replace("\r\n", "\n"),
         }
 
@@ -1941,7 +1440,7 @@ class ProjectPanel:
             if selected == self._run_mode_label(mode):
                 self.run_mode_var.set(mode)
                 break
-        self.app._save_settings()
+        self.app.mark_settings_dirty()
 
     def _confirm_policy_label(self, policy: str) -> str:
         labels = CONFIRM_POLICY_LABELS[_normalize_confirm_policy(policy)]
@@ -1958,7 +1457,7 @@ class ProjectPanel:
             if selected == self._confirm_policy_label(policy):
                 self.confirm_policy_var.set(policy)
                 break
-        self.app._save_settings()
+        self.app.mark_settings_dirty()
 
     def _project_scope_label(self, scope: str) -> str:
         labels = PROJECT_SCOPE_LABELS[_normalize_project_scope(scope)]
@@ -1975,7 +1474,43 @@ class ProjectPanel:
             if selected == self._project_scope_label(scope):
                 self.project_scope_var.set(scope)
                 break
-        self.app._save_settings()
+        self.app.mark_settings_dirty()
+
+    def _session_name_mode_label(self, mode: str) -> str:
+        labels = SESSION_NAME_MODE_LABELS[_normalize_session_name_mode(mode)]
+        return labels.get(self._lang()) or labels.get("en") or mode
+
+    def _refresh_session_name_mode_combo(self) -> None:
+        labels = [self._session_name_mode_label(mode) for mode in SESSION_NAME_MODE_VALUES]
+        self.session_name_mode_combo.configure(values=labels)
+        self.session_name_mode_combo.set(self._session_name_mode_label(self.session_name_mode_var.get()))
+
+    def _on_session_name_mode_selected(self) -> None:
+        selected = self.session_name_mode_combo.get().strip()
+        for mode in SESSION_NAME_MODE_VALUES:
+            if selected == self._session_name_mode_label(mode):
+                self.session_name_mode_var.set(mode)
+                break
+        if self.session_name_mode_var.get() == "project_time":
+            self.session_name_var.set(_format_project_time_session_name(self.project_var.get()))
+        self.app.mark_settings_dirty()
+
+    def _outside_scope_conflict_label(self, mode: str) -> str:
+        labels = OUTSIDE_SCOPE_CONFLICT_LABELS[_normalize_outside_scope_conflict(mode)]
+        return labels.get(self._lang()) or labels.get("en") or mode
+
+    def _refresh_outside_scope_conflict_combo(self) -> None:
+        labels = [self._outside_scope_conflict_label(mode) for mode in OUTSIDE_SCOPE_CONFLICT_VALUES]
+        self.outside_scope_conflict_combo.configure(values=labels)
+        self.outside_scope_conflict_combo.set(self._outside_scope_conflict_label(self.outside_scope_conflict_var.get()))
+
+    def _on_outside_scope_conflict_selected(self) -> None:
+        selected = self.outside_scope_conflict_combo.get().strip()
+        for mode in OUTSIDE_SCOPE_CONFLICT_VALUES:
+            if selected == self._outside_scope_conflict_label(mode):
+                self.outside_scope_conflict_var.set(mode)
+                break
+        self.app.mark_settings_dirty()
 
     def _network_access_label(self, access: str) -> str:
         labels = NETWORK_ACCESS_LABELS[_normalize_network_access(access)]
@@ -1992,28 +1527,20 @@ class ProjectPanel:
             if selected == self._network_access_label(access):
                 self.network_access_var.set(access)
                 break
-        self.app._save_settings()
-
-    def _completion_power_action_label(self, action: str) -> str:
-        labels = COMPLETION_POWER_ACTION_LABELS[_normalize_completion_power_action(action)]
-        return labels.get(self._lang()) or labels.get("en") or action
-
-    def _refresh_completion_power_action_combo(self) -> None:
-        labels = [self._completion_power_action_label(action) for action in COMPLETION_POWER_ACTION_VALUES]
-        self.completion_power_action_combo.configure(values=labels)
-        self.completion_power_action_combo.set(self._completion_power_action_label(self.completion_power_action_var.get()))
-
-    def _on_completion_power_action_selected(self) -> None:
-        selected = self.completion_power_action_combo.get().strip()
-        for action in COMPLETION_POWER_ACTION_VALUES:
-            if selected == self._completion_power_action_label(action):
-                self.completion_power_action_var.set(action)
-                break
-        self.app._save_settings()
+        self.app.mark_settings_dirty()
 
     def _toggle_simple_mode(self) -> None:
         self._apply_simple_mode()
-        self.app._save_settings()
+        self._refresh_checkbutton_labels()
+        self.app.mark_settings_dirty()
+
+    def _toggle_fast_mode(self) -> None:
+        self._refresh_checkbutton_labels()
+        self.app.mark_settings_dirty()
+
+    def _on_checkbutton_changed(self) -> None:
+        self._refresh_checkbutton_labels()
+        self.app.mark_settings_dirty()
 
     def _apply_simple_mode(self) -> None:
         simple = bool(self.simple_mode_var.get())
@@ -2049,7 +1576,7 @@ class ProjectPanel:
 
     def _on_estimate_input_changed(self) -> None:
         self._refresh_estimated_time()
-        self.app._save_settings()
+        self.app.mark_settings_dirty()
 
     def _refresh_estimated_time(self) -> None:
         try:
@@ -2083,13 +1610,156 @@ class ProjectPanel:
             value = self._format_duration_range(low, high)
         self.estimated_time_var.set(self._t("estimated_time", value=value))
 
+    def _refresh_checkbutton_labels(self) -> None:
+        self.preflight_summary_chk.configure(text=_checked_label(self._t("preflight_summary"), bool(self.preflight_summary_var.get())))
+        self.notify_on_plan_done_chk.configure(text=_checked_label(self._t("notify_on_plan_done"), bool(self.notify_on_plan_done_var.get())))
+        self.notify_on_needs_user_chk.configure(text=_checked_label(self._t("notify_on_needs_user"), bool(self.notify_on_needs_user_var.get())))
+        self.auto_git_backup_on_done_chk.configure(text=_checked_label(self._t("auto_git_backup_on_done"), bool(self.auto_git_backup_on_done_var.get())))
+        self.simple_mode_chk.configure(text=_checked_label(self._t("simple_mode"), bool(self.simple_mode_var.get())))
+        self.fast_mode_chk.configure(text=_checked_label(self._t("fast_mode"), bool(self.fast_mode_var.get())))
+
+    def _refresh_plan_progress(self) -> None:
+        if self._plan_progress_refresh_pending:
+            return
+        try:
+            plan_path = self._resolve_plan_path()
+        except Exception:
+            plan_path = None
+        inline_text = ""
+        try:
+            raw_plan = self.plan_inline_text.get("1.0", "end-1c")
+            inline_text = self._normalize_plan_text(raw_plan) if raw_plan.strip() else ""
+        except Exception:
+            inline_text = ""
+        self._plan_progress_refresh_pending = True
+
+        def worker() -> None:
+            start = time.perf_counter()
+            text = ""
+            signature = ""
+            if plan_path is not None:
+                try:
+                    signature = _file_signature(plan_path)
+                    if "|missing" not in signature:
+                        text = _read_tail_text_from_path(plan_path, 60000)
+                except Exception:
+                    text = ""
+            if not text:
+                text = inline_text
+                signature = f"inline|{len(inline_text)}|{hash(inline_text)}"
+            value = self._t("plan_progress", value=_plan_progress_text(text))
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+            def apply() -> None:
+                ui_start = time.perf_counter()
+                self._plan_progress_refresh_pending = False
+                if signature:
+                    self._last_plan_progress_signature = signature
+                    self._last_plan_progress_at = time.monotonic()
+                self.plan_progress_var.set(value)
+                self.app._perf_record("read.plan_progress", elapsed_ms)
+                self.app._perf_record("ui.plan_progress_apply", (time.perf_counter() - ui_start) * 1000.0)
+
+            try:
+                self.app.root.after(0, apply)
+            except Exception:
+                self._plan_progress_refresh_pending = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_plan_progress_sync(self) -> None:
+        text = ""
+        try:
+            plan_path = self._resolve_plan_path()
+            if plan_path.exists():
+                stat = plan_path.stat()
+                signature = f"{plan_path}|{stat.st_mtime_ns}|{stat.st_size}"
+                now = time.monotonic()
+                if signature == self._last_plan_progress_signature and (now - self._last_plan_progress_at) < (PLAN_PROGRESS_POLL_MS / 1000.0):
+                    return
+                self._last_plan_progress_signature = signature
+                self._last_plan_progress_at = now
+                text = self._read_tail_text(plan_path, 60000)
+        except Exception:
+            text = ""
+        if not text:
+            try:
+                raw_plan = self.plan_inline_text.get("1.0", "end-1c")
+                text = self._normalize_plan_text(raw_plan) if raw_plan.strip() else ""
+            except Exception:
+                text = ""
+        self.plan_progress_var.set(self._t("plan_progress", value=_plan_progress_text(text)))
+
+    def mark_mobile_snapshot_dirty(self) -> None:
+        self._mobile_snapshot_dirty = True
+        self._mobile_snapshot_cache_at = 0.0
+        self._mobile_snapshot_file_cache.clear()
+
+    def _schedule_mobile_snapshot_refresh(self) -> None:
+        try:
+            self._refresh_mobile_snapshot_summary()
+        except Exception:
+            pass
+
+    def _refresh_mobile_snapshot_summary(self) -> None:
+        start = time.perf_counter()
+        now = time.monotonic()
+        if self._mobile_snapshot_cache and not self._mobile_snapshot_dirty and (now - self._mobile_snapshot_cache_at) < MOBILE_SNAPSHOT_CACHE_SECONDS:
+            return
+        projects = list(self.panels)
+        status_labels = {
+            "idle": self._t("idle"),
+            "running": self._t("status_running"),
+            "paused": self._t("status_paused"),
+            "stopping": self._t("status_stopping"),
+        }
+        snapshot_projects: list[dict] = []
+        running_count = 0
+        for index, panel in enumerate(projects):
+            status = "idle"
+            status_label = status_labels["idle"]
+            if panel.state.stopping:
+                status = "stopping"
+                status_label = status_labels["stopping"]
+            elif panel.state.paused:
+                status = "paused"
+                status_label = status_labels["paused"]
+            elif panel.state.running:
+                status = "running"
+                status_label = status_labels["running"]
+                running_count += 1
+            elif panel.state.needs_user:
+                status = "paused"
+                status_label = "Need user"
+            snapshot_projects.append(
+                {
+                    "index": index,
+                    "title": panel.title(),
+                    "project_root": panel.project_var.get().strip(),
+                    "plan_file": panel.plan_var.get().strip() or "plan.md",
+                    "running": bool(panel.state.running),
+                    "paused": bool(panel.state.paused),
+                    "stopping": bool(panel.state.stopping),
+                    "needs_user": bool(panel.state.needs_user or panel.state.paused),
+                    "status": status,
+                    "status_label": status_label,
+                    "context_usage": panel.context_usage_value_var.get().strip(),
+                    "conversation_tail": "",
+                    "has_detail": bool(panel._conversation_file_text_cache or panel._conversation_widget_text_cache),
+                }
+            )
+        self._mobile_snapshot_cache = {"projects": snapshot_projects, "running_count": running_count}
+        self._mobile_snapshot_cache_at = now
+        self._mobile_snapshot_dirty = False
+        self._perf_record("status.mobile_summary", (time.perf_counter() - start) * 1000.0)
+
     def _format_duration_range(self, low_minutes: int, high_minutes: int) -> str:
         def fmt(minutes: int) -> str:
             if minutes < 60:
-                return f"{minutes}分钟" if _is_chinese_language(self.app.language_var.get()) else f"{minutes} min"
+                return f"{minutes}鍒嗛挓" if _is_chinese_language(self.app.language_var.get()) else f"{minutes} min"
             hours = minutes / 60.0
             if _is_chinese_language(self.app.language_var.get()):
-                return f"{hours:.1f}小时"
+                return f"{hours:.1f}灏忔椂"
             return f"{hours:.1f} h"
         return f"{fmt(low_minutes)} - {fmt(high_minutes)}"
 
@@ -2177,11 +1847,13 @@ class ProjectPanel:
         self.plan_inline_text.grid(row=plan_inline_row, column=1, columnspan=2, sticky="nsew", **pad)
         if self.plan_inline_default:
             self.plan_inline_text.insert("1.0", self.plan_inline_default)
-        self.plan_inline_text.bind("<KeyRelease>", lambda _event: self._refresh_estimated_time())
-        self.plan_inline_text.bind("<FocusOut>", lambda _event: self.app._save_settings())
+        self.plan_inline_text.bind("<KeyRelease>", lambda _event: (self._refresh_estimated_time(), self._refresh_plan_progress()))
+        self.plan_inline_text.bind("<FocusOut>", lambda _event: self.app.mark_settings_dirty())
         self.plan_size_hint_lbl = ttk.Label(frm, text="", foreground="#666")
         self.plan_size_hint_lbl.grid(row=plan_inline_row + 1, column=1, columnspan=2, sticky="w", padx=10, pady=(0, 4))
-        row = plan_inline_row + 1
+        self.plan_progress_lbl = ttk.Label(frm, textvariable=self.plan_progress_var, foreground="#444")
+        self.plan_progress_lbl.grid(row=plan_inline_row + 2, column=1, columnspan=2, sticky="w", padx=10, pady=(0, 4))
+        row = plan_inline_row + 2
 
         row += 1
         self.session_name_label = ttk.Label(frm, text="")
@@ -2194,7 +1866,17 @@ class ProjectPanel:
         ttk.Spinbox(session_num_box, from_=1, to=9999, textvariable=self.session_number_var, width=8).pack(side="left", padx=8)
         self.simple_mode_chk = ttk.Checkbutton(session_num_box, text="", variable=self.simple_mode_var, command=self._toggle_simple_mode)
         self.simple_mode_chk.pack(side="left", padx=(12, 0))
+        self.fast_mode_chk = ttk.Checkbutton(session_num_box, text="", variable=self.fast_mode_var, command=self._toggle_fast_mode)
+        self.fast_mode_chk.pack(side="left", padx=(12, 0))
         self._advanced_widgets.append(self.session_number_label)
+
+        row += 1
+        self.session_name_mode_label = ttk.Label(frm, text="")
+        self.session_name_mode_label.grid(row=row, column=0, sticky="w", **pad)
+        self.session_name_mode_combo = ttk.Combobox(frm, state="readonly", width=44)
+        self.session_name_mode_combo.grid(row=row, column=1, sticky="w", **pad)
+        self.session_name_mode_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_session_name_mode_selected())
+        self._advanced_widgets.extend([self.session_name_mode_label, self.session_name_mode_combo])
 
         row += 1
         self.run_mode_label = ttk.Label(frm, text="")
@@ -2239,6 +1921,14 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.project_scope_label, self.project_scope_combo])
 
         row += 1
+        self.outside_scope_conflict_label = ttk.Label(frm, text="")
+        self.outside_scope_conflict_label.grid(row=row, column=0, sticky="w", **pad)
+        self.outside_scope_conflict_combo = ttk.Combobox(frm, state="readonly", width=44)
+        self.outside_scope_conflict_combo.grid(row=row, column=1, sticky="w", **pad)
+        self.outside_scope_conflict_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_outside_scope_conflict_selected())
+        self._advanced_widgets.extend([self.outside_scope_conflict_label, self.outside_scope_conflict_combo])
+
+        row += 1
         self.network_access_label = ttk.Label(frm, text="")
         self.network_access_label.grid(row=row, column=0, sticky="w", **pad)
         self.network_access_combo = ttk.Combobox(frm, state="readonly", width=44)
@@ -2254,35 +1944,17 @@ class ProjectPanel:
         self.context_usage_lbl = ttk.Label(frm, textvariable=self.context_usage_var, foreground="#444")
         self.context_usage_lbl.grid(row=row, column=1, sticky="e", **pad)
 
-        self.preflight_summary_chk = ttk.Checkbutton(frm, text="", variable=self.preflight_summary_var)
+        self.preflight_summary_chk = ttk.Checkbutton(frm, text="", variable=self.preflight_summary_var, command=self._on_checkbutton_changed)
         self.preflight_summary_chk.grid(row=row, column=2, sticky="e", **pad)
         self._advanced_widgets.extend([self.threshold_label, self.threshold_spin, self.context_usage_lbl, self.preflight_summary_chk])
 
         row += 1
-        self.completion_power_action_label = ttk.Label(frm, text="")
-        self.completion_power_action_label.grid(row=row, column=0, sticky="w", **pad)
-        self.completion_power_action_combo = ttk.Combobox(frm, state="readonly", width=30)
-        self.completion_power_action_combo.grid(row=row, column=1, sticky="w", **pad)
-        self.completion_power_action_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_completion_power_action_selected())
-        power_delay_box = ttk.Frame(frm)
-        power_delay_box.grid(row=row, column=2, sticky="e", **pad)
-        self.completion_power_delay_label = ttk.Label(power_delay_box, text="")
-        self.completion_power_delay_label.pack(side="left")
-        self.completion_power_delay_spin = ttk.Spinbox(power_delay_box, from_=0, to=1440, textvariable=self.completion_power_delay_var, width=8)
-        self.completion_power_delay_spin.pack(side="left", padx=(8, 0))
-        self._advanced_widgets.extend([
-            self.completion_power_action_label,
-            self.completion_power_action_combo,
-            power_delay_box,
-        ])
-
-        row += 1
-        self.notify_on_plan_done_chk = ttk.Checkbutton(frm, text="", variable=self.notify_on_plan_done_var, command=self.app._save_settings)
+        self.notify_on_plan_done_chk = ttk.Checkbutton(frm, text="", variable=self.notify_on_plan_done_var, command=self._on_checkbutton_changed)
         self.notify_on_plan_done_chk.grid(row=row, column=1, sticky="w", **pad)
-        self.notify_on_needs_user_chk = ttk.Checkbutton(frm, text="", variable=self.notify_on_needs_user_var, command=self.app._save_settings)
+        self.notify_on_needs_user_chk = ttk.Checkbutton(frm, text="", variable=self.notify_on_needs_user_var, command=self._on_checkbutton_changed)
         self.notify_on_needs_user_chk.grid(row=row, column=2, sticky="e", **pad)
         row += 1
-        self.auto_git_backup_on_done_chk = ttk.Checkbutton(frm, text="", variable=self.auto_git_backup_on_done_var, command=self.app._save_settings)
+        self.auto_git_backup_on_done_chk = ttk.Checkbutton(frm, text="", variable=self.auto_git_backup_on_done_var, command=self._on_checkbutton_changed)
         self.auto_git_backup_on_done_chk.grid(row=row, column=1, columnspan=2, sticky="w", **pad)
         self._advanced_widgets.extend([self.notify_on_plan_done_chk, self.notify_on_needs_user_chk, self.auto_git_backup_on_done_chk])
 
@@ -2331,6 +2003,10 @@ class ProjectPanel:
         self.conversation_label.pack(anchor="w")
         self.view_conversation_btn = ttk.Button(conversation_label_frame, text="", command=self._open_conversation_viewer)
         self.view_conversation_btn.pack(anchor="w", pady=(8, 0))
+        self.conversation_recycle_btn = ttk.Button(conversation_label_frame, text="", command=self._recycle_selected_conversation)
+        self.conversation_recycle_btn.pack(anchor="w", pady=(8, 0))
+        self.conversation_recycle_bin_btn = ttk.Button(conversation_label_frame, text="", command=self._show_conversation_recycle_bin)
+        self.conversation_recycle_bin_btn.pack(anchor="w", pady=(8, 0))
         conversation_header = ttk.Frame(frm)
         conversation_header.grid(row=row, column=1, columnspan=2, sticky="we", padx=10, pady=(0, 0))
         conversation_header.columnconfigure(1, weight=1)
@@ -2407,7 +2083,7 @@ class ProjectPanel:
         delta = getattr(event, "delta", 0)
         if not delta:
             return None
-        step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        step = -max(1, min(3, abs(int(delta / 120)))) if delta > 0 else max(1, min(3, abs(int(delta / 120))))
         self.canvas.yview_scroll(step, "units")
         return "break"
 
@@ -2427,7 +2103,7 @@ class ProjectPanel:
         self.project_label.configure(text=self._t("project_root"))
         self.plan_label.configure(text=self._t("plan_file"))
         self.threshold_label.configure(text=self._t("threshold"))
-        self.preflight_summary_chk.configure(text=self._t("preflight_summary"))
+        self._refresh_checkbutton_labels()
         self.log_label.configure(text=self._t("log_file"))
         self.conversation_file_label.configure(text=self._t("conversation_save_path"))
         self.plan_size_hint_lbl.configure(text=self._t("plan_size_hint"))
@@ -2437,6 +2113,8 @@ class ProjectPanel:
         self.open_log_btn.configure(text=self._t("open_log"))
         self.create_plan_btn.configure(text=self._t("create_plan"))
         self.session_name_label.configure(text=self._t("session_name"))
+        self.session_name_mode_label.configure(text=self._t("session_name_mode"))
+        self._refresh_session_name_mode_combo()
         self.session_number_label.configure(text=self._t("session_number"))
         self.run_mode_label.configure(text=self._t("run_mode"))
         self._refresh_run_mode_combo()
@@ -2447,19 +2125,17 @@ class ProjectPanel:
         self._refresh_confirm_policy_combo()
         self.project_scope_label.configure(text=self._t("project_scope"))
         self._refresh_project_scope_combo()
+        self.outside_scope_conflict_label.configure(text=self._t("outside_scope_conflict"))
+        self._refresh_outside_scope_conflict_combo()
         self.network_access_label.configure(text=self._t("network_access"))
         self._refresh_network_access_combo()
-        self.completion_power_action_label.configure(text=self._t("completion_power_action"))
-        self.completion_power_delay_label.configure(text=self._t("completion_power_delay"))
-        self._refresh_completion_power_action_combo()
-        self.notify_on_plan_done_chk.configure(text=self._t("notify_on_plan_done"))
-        self.notify_on_needs_user_chk.configure(text=self._t("notify_on_needs_user"))
-        self.auto_git_backup_on_done_chk.configure(text=self._t("auto_git_backup_on_done"))
-        self.simple_mode_chk.configure(text=self._t("simple_mode"))
+        self._refresh_checkbutton_labels()
         self.plan_inline_label.configure(text=self._t("plan_inline"))
         self.view_plan_btn.configure(text=self._t("view_plan"))
         self.conversation_label.configure(text=self._t("conversation_output"))
         self.view_conversation_btn.configure(text=self._t("view_conversation"))
+        self.conversation_recycle_btn.configure(text=self._t("recycle_conversation"))
+        self.conversation_recycle_bin_btn.configure(text=self._t("conversation_recycle_bin"))
         self.open_conversation_btn.configure(text=self._t("open_conversation"))
         self.export_md_btn.configure(text=self._t("export_md"))
         self.export_txt_btn.configure(text=self._t("export_txt"))
@@ -2470,8 +2146,10 @@ class ProjectPanel:
         self.check_codex_btn.configure(text=self._t("check_codex"))
         self.help_btn.configure(text=self._t("help"))
         self._refresh_status()
-        self._refresh_conversation_meta()
         self._refresh_estimated_time()
+        if self.app.is_panel_visible(self):
+            self._refresh_conversation_meta()
+            self._refresh_plan_progress()
 
     def _pick_project(self) -> None:
         p = filedialog.askdirectory()
@@ -2487,7 +2165,7 @@ class ProjectPanel:
         p = filedialog.askopenfilename(filetypes=[("Markdown", "*.md"), ("All files", "*.*")])
         if p:
             self.plan_var.set(p)
-            self.app._save_settings()
+            self.app.mark_settings_dirty()
 
     def _resolve_plan_path(self) -> Path:
         project = Path(self.project_var.get().strip())
@@ -2499,25 +2177,43 @@ class ProjectPanel:
         initial_dir = self._conversation_path().parent
         p = filedialog.asksaveasfilename(
             initialdir=str(initial_dir),
-            initialfile="conversation.jsonl",
-            defaultextension=".jsonl",
-            filetypes=[("JSON Lines", "*.jsonl"), ("All files", "*.*")],
+            initialfile="conversation.md",
+            defaultextension=".md",
+            filetypes=[("Markdown", "*.md"), ("JSON Lines", "*.jsonl"), ("All files", "*.*")],
         )
         if p:
             self.conversation_file_var.set(p)
             self._last_conversation_signature = ""
             self._refresh_conversation_meta()
-            self.app._save_settings()
+            self.app.mark_settings_dirty()
 
     def _check_codex(self) -> None:
-        try:
-            proc = subprocess.run(["codex", "--version"], capture_output=True, text=True)
-            if proc.returncode == 0:
-                messagebox.showinfo(self._t("codex_title"), self._t("codex_ok"))
-            else:
-                messagebox.showerror(self._t("codex_title"), proc.stderr or proc.stdout or self._t("codex_failed"))
-        except Exception as e:
-            messagebox.showerror(self._t("codex_title"), str(e))
+        def worker() -> None:
+            try:
+                proc = subprocess.run(
+                    ["codex", "--version"],
+                    capture_output=True,
+                    text=True,
+                    creationflags=_hidden_creationflags(),
+                )
+                ok = proc.returncode == 0
+                message = self._t("codex_ok") if ok else (proc.stderr or proc.stdout or self._t("codex_failed"))
+            except Exception as e:
+                ok = False
+                message = str(e)
+
+            def apply() -> None:
+                if ok:
+                    messagebox.showinfo(self._t("codex_title"), message)
+                else:
+                    messagebox.showerror(self._t("codex_title"), message)
+
+            try:
+                self.app.root.after(0, apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _open_log(self) -> None:
         path = Path(self.log_var.get().strip())
@@ -2530,13 +2226,7 @@ class ProjectPanel:
             messagebox.showerror(self._t("log_title"), str(e))
 
     def _read_tail_text(self, path: Path, max_bytes: int) -> str:
-        try:
-            size = path.stat().st_size
-            with path.open("rb") as handle:
-                handle.seek(max(0, size - max_bytes))
-                return handle.read(max_bytes).decode("utf-8", errors="replace")
-        except Exception:
-            return ""
+        return _read_tail_text_from_path(path, max_bytes)
 
     def _latest_context_usage_from_log(self) -> str:
         log_text = self.log_var.get().strip()
@@ -2571,13 +2261,9 @@ class ProjectPanel:
     def _refresh_conversation_meta(self) -> None:
         usage_value = self.context_usage_value_var.get().strip()
         if not usage_value or usage_value == "-":
-            usage_value = self._latest_context_usage_from_log()
-            if usage_value:
-                self.context_usage_value_var.set(usage_value)
-        if not usage_value or usage_value == "-":
             usage_value = self._t("context_usage_missing")
         self.context_usage_var.set(self._t("context_usage", value=usage_value))
-        self.conversation_path_var.set(f"{self._t('conversation_file')}：{self._short_path(self._conversation_path())}")
+        self.conversation_path_var.set(f"{self._t('conversation_file')}: {self._short_path(self._conversation_path())}")
 
     def _refresh_context_usage_for_selected_tab(self) -> None:
         try:
@@ -2604,7 +2290,9 @@ class ProjectPanel:
     def _open_plan_viewer(self) -> None:
         self._open_text_viewer(
             self._t("plan_inline"),
-            lambda: self.plan_inline_text.get("1.0", "end-1c"),
+            self._read_plan_viewer_text,
+            save_text=self._save_plan_viewer_text,
+            editable=True,
         )
 
     def _open_conversation_viewer(self) -> None:
@@ -2614,9 +2302,32 @@ class ProjectPanel:
             refresh_before_read=self._refresh_conversation_from_disk,
         )
 
+    def _read_plan_viewer_text(self) -> str:
+        try:
+            plan_path = self._resolve_plan_path()
+            original_path = _default_original_plan_path(plan_path)
+            path = original_path if original_path.exists() else plan_path
+            if path.exists():
+                return _read_text_best_effort(path)
+        except Exception:
+            pass
+        return self.plan_inline_text.get("1.0", "end-1c")
+
+    def _save_plan_viewer_text(self, value: str) -> None:
+        plan_path = self._resolve_plan_path()
+        original_path = _default_original_plan_path(plan_path)
+        path = original_path if original_path.exists() else original_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value.rstrip() + "\n", encoding="utf-8")
+        self.plan_var.set(str(plan_path))
+        self.plan_inline_text.delete("1.0", "end")
+        self.plan_inline_text.insert("1.0", value)
+        self._refresh_estimated_time()
+        self._refresh_plan_progress()
+        self.app.mark_settings_dirty()
+
     def _export_conversation(self, file_type: str) -> None:
         try:
-            self._refresh_conversation_from_disk()
             if file_type == "md":
                 content = self._conversation_markdown()
                 suffix = "md"
@@ -2640,69 +2351,137 @@ class ProjectPanel:
             messagebox.showerror(self._t("error_title"), str(e))
 
     def _conversation_markdown(self) -> str:
-        path = self._conversation_path()
-        events = self._read_conversation_events_v2(path)
-        if not events:
-            return self._current_conversation_text()
-        lines = [
-            f"# {self._t('conversation_output')}",
-            "",
-            f"- {self._t('conversation_file')}: `{path}`",
-            "",
-        ]
-        for item in events:
-            event = str(item.get("event") or "")
-            ts = str(item.get("ts") or "")
-            marker = str(item.get("marker") or "").strip()
-            step = str(item.get("step") or "").strip()
-            title = {
-                "prompt": self._t("event_prompt"),
-                "assistant": self._t("event_assistant"),
-                "status": self._t("event_status"),
-            }.get(event, event or self._t("event_generic"))
-            header = f"## {title}"
-            if marker:
-                header += f" [{marker}]"
-            lines.extend([header, ""])
-            meta = []
-            if ts:
-                meta.append(f"时间：{ts}")
-            if step and event != "status":
-                meta.append(f"{self._t('current_step')}：{step}")
-            if meta:
-                lines.extend(["> " + " | ".join(meta), ""])
-            text = str(item.get("text") or "").strip()
-            if text:
-                lines.extend([text, ""])
-        return "\n".join(lines).rstrip()
+        content = self._current_conversation_text()
+        if not content.strip():
+            return ""
+        return "\n".join(
+            [
+                f"# {self._t('conversation_output')}",
+                "",
+                f"- {self._t('conversation_file')}: `{self._conversation_path()}`",
+                "",
+                content,
+            ]
+        ).rstrip()
 
     def _current_conversation_text(self) -> str:
         try:
             selected = self.conversation_notebook.select()
             if selected:
-                for widget in self.conversation_tabs.values():
-                    if str(widget.master) == selected:
-                        return widget.get("1.0", "end-1c")
+                for title, widget in self.conversation_tabs.items():
+                    if str(self._conversation_tab_frame(widget)) == selected:
+                        return self._conversation_widget_text_cache.get(title, "")
         except Exception:
             pass
-        path = self._conversation_path()
-        events = self._read_conversation_events_v2(path)
-        rendered = self._render_conversation_events_v2(events)
-        if rendered:
-            return "\n\n".join(f"==== {title} ====\n{text}" for title, text in rendered.items())
-        return ""
+        if self._conversation_widget_text_cache:
+            return "\n\n".join(f"==== {title} ====\n{text}" for title, text in self._conversation_widget_text_cache.items())
+        return self._conversation_file_text_cache
 
     def _refresh_conversation_from_disk(self) -> None:
-        path = self._conversation_path()
-        events = self._read_conversation_events_v2(path)
-        rendered = self._render_conversation_events_v2(events)
-        self._sync_conversation_tabs_v2(rendered)
+        self.request_conversation_refresh(force=True)
+
+    def force_refresh(self) -> None:
+        self._lazy_dirty = False
+        self._last_visible_refresh_at = time.monotonic()
+        self._refresh_status()
+        self._refresh_estimated_time()
+        self._refresh_plan_progress()
+        self._refresh_conversation_meta()
+        self._refresh_conversation_from_disk()
+        self._refresh_checkbutton_labels()
+
+    def refresh_visible_panel(self) -> None:
+        if not self.app.is_panel_visible(self):
+            self._lazy_dirty = True
+            return
+        if self.app.is_restore_light_phase():
+            self._lazy_dirty = True
+            return
+        now = time.monotonic()
+        if not self._lazy_dirty and (now - self._last_visible_refresh_at) < 1.5:
+            self._refresh_status()
+            return
+        self._lazy_dirty = False
+        self._last_visible_refresh_at = now
+        self._refresh_status()
+        self._refresh_estimated_time()
+        self._refresh_plan_progress()
+        self._refresh_conversation_meta()
+        self._refresh_conversation_from_disk()
+
+    def _selected_conversation_title(self) -> str:
+        try:
+            return str(self.conversation_notebook.tab(self.conversation_notebook.select(), "text") or "")
+        except Exception:
+            return ""
+
+    def _selected_conversation_titles(self) -> tuple[str, str]:
+        try:
+            selected = self.conversation_notebook.select()
+            display_title = str(self.conversation_notebook.tab(selected, "text") or "")
+            for title, widget in self.conversation_tabs.items():
+                if str(self._conversation_tab_frame(widget)) == selected:
+                    return display_title, title
+            return display_title, display_title
+        except Exception:
+            return "", ""
+
+    def _recycle_selected_conversation(self) -> None:
+        display_title, full_title = self._selected_conversation_titles()
+        if not display_title and not full_title:
+            return
+        if display_title:
+            self.conversation_recycled_titles.add(display_title)
+        if full_title:
+            self.conversation_recycled_titles.add(full_title)
+        self._last_conversation_signature = ""
+        self._conversation_render_cache_signature = ""
+        self._lazy_dirty = True
+        current_rendered = dict(self._conversation_widget_text_cache)
+        if current_rendered:
+            self._sync_conversation_tabs_v2(current_rendered)
+        self._refresh_conversation_from_disk()
+        self.app._save_settings()
+        messagebox.showinfo(self._t("conversation_recycle_bin"), self._t("conversation_recycled"))
+
+    def _show_conversation_recycle_bin(self) -> None:
+        if not self.conversation_recycled_titles:
+            messagebox.showinfo(self._t("conversation_recycle_bin"), self._t("empty_recycle_bin"))
+            return
+        win = tk.Toplevel(self.frame)
+        win.title(self._t("conversation_recycle_bin"))
+        win.geometry("520x300")
+        frame = ttk.Frame(win)
+        frame.pack(fill="both", expand=True, padx=10, pady=10)
+        listbox = tk.Listbox(frame, height=10)
+        listbox.pack(fill="both", expand=True)
+        for title in sorted(self.conversation_recycled_titles):
+            listbox.insert("end", title)
+
+        def restore_selected() -> None:
+            sel = listbox.curselection()
+            if not sel:
+                return
+            title = str(listbox.get(sel[0]))
+            self.conversation_recycled_titles.discard(title)
+            self._last_conversation_signature = ""
+            self._lazy_dirty = True
+            self._refresh_conversation_from_disk()
+            self.app._save_settings()
+            win.destroy()
+
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text=self._t("restore_conversation"), command=restore_selected).pack(side="left")
+        ttk.Button(btns, text=self._t("close"), command=win.destroy).pack(side="right")
 
     def _open_text_viewer(
         self,
         title: str,
         read_text,
         refresh_before_read=None,
+        save_text=None,
+        editable: bool = False,
     ) -> None:
         win = tk.Toplevel(self.frame)
         win.title(title)
@@ -2720,12 +2499,20 @@ class ProjectPanel:
             if refresh_before_read:
                 refresh_before_read()
             value = read_text() or ""
+            if not editable and len(value) > 60000:
+                value = value[-60000:]
             text.configure(state="normal")
             text.delete("1.0", "end")
             if value:
                 text.insert("1.0", value)
-            text.configure(state="disabled")
+            text.configure(state=("normal" if editable else "disabled"))
             text.see("end")
+
+        def save_current() -> None:
+            if not save_text:
+                return
+            save_text(text.get("1.0", "end-1c"))
+            status_var.set(self._t("saved"))
 
         def maximize_or_restore() -> None:
             try:
@@ -2741,10 +2528,14 @@ class ProjectPanel:
                 win.attributes("-fullscreen", full)
                 max_btn.configure(text=self._t("restore") if full else self._t("maximize"))
 
+        status_var = tk.StringVar(value="")
         refresh_btn = ttk.Button(toolbar, text=self._t("refresh"), command=reload_text)
         refresh_btn.pack(side="left")
+        if save_text:
+            ttk.Button(toolbar, text=self._t("save"), command=save_current).pack(side="left", padx=8)
         max_btn = ttk.Button(toolbar, text=self._t("maximize"), command=maximize_or_restore)
         max_btn.pack(side="left", padx=8)
+        ttk.Label(toolbar, textvariable=status_var, foreground="#444").pack(side="left", padx=8)
         ttk.Button(toolbar, text=self._t("close"), command=win.destroy).pack(side="right")
 
         win.bind("<F5>", lambda _event: reload_text())
@@ -2759,9 +2550,9 @@ class ProjectPanel:
             return Path(custom_text)
         log_text = self.log_var.get().strip()
         if log_text:
-            return Path(log_text).parent / "conversation.jsonl"
+            return Path(log_text).parent / "conversation.md"
         project = Path(self.project_var.get().strip())
-        return project / "tools" / "codex-longrunner" / ".longrunner" / "conversation.jsonl"
+        return project / "tools" / "codex-longrunner" / ".longrunner" / "conversation.md"
 
     def _short_path(self, path: Path, max_chars: int = 76) -> str:
         text = str(path)
@@ -2775,20 +2566,49 @@ class ProjectPanel:
         return "..." + text[-(max_chars - 3):]
 
     def _read_conversation_events_v2(self, path: Path) -> list[dict]:
+        signature = _file_signature(path)
+        if signature == self._conversation_events_cache_signature:
+            return list(self._conversation_events_cache)
         if not path.exists():
+            self._conversation_events_cache_signature = signature
+            self._conversation_events_cache = []
             return []
-        raw = self._read_tail_text(path, 800000)
+        raw = self._read_tail_text(path, CONVERSATION_EVENT_TAIL_BYTES)
         if not raw:
+            self._conversation_events_cache_signature = signature
+            self._conversation_events_cache = []
             return []
         events: list[dict] = []
-        for line in [line for line in raw.splitlines() if line.strip()][-180:]:
+        event_lines: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("<!-- LONGRUNNER_EVENT "):
+                event_lines.append(line)
+            elif line.startswith("{"):
+                event_lines.append(line)
+        for line in event_lines[-CONVERSATION_RENDER_MAX_EVENTS:]:
             try:
+                if line.startswith("<!-- LONGRUNNER_EVENT ") and line.endswith(" -->"):
+                    line = line[len("<!-- LONGRUNNER_EVENT "):-len(" -->")]
                 item = json.loads(line)
             except Exception:
                 continue
             if isinstance(item, dict):
                 events.append(item)
+        self._conversation_events_cache_signature = signature
+        self._conversation_events_cache = list(events)
         return events
+
+    def _conversation_rendered_cached(self, path: Path) -> dict[str, str]:
+        signature = f"{_file_signature(path)}|{self._lang()}|{','.join(sorted(self.conversation_recycled_titles))}"
+        if signature == self._conversation_render_cache_signature:
+            return dict(self._conversation_render_cache)
+        rendered = self._render_conversation_events_v2(self._read_conversation_events_v2(path))
+        self._conversation_render_cache_signature = signature
+        self._conversation_render_cache = dict(rendered)
+        return rendered
 
     def _render_conversation_events_v2(self, events: list[dict]) -> dict[str, str]:
         blocks_by_key: dict[str, list[str]] = {}
@@ -2833,7 +2653,7 @@ class ProjectPanel:
             step = str(item.get("step") or "").strip()
             header = f"[{ts}] {event_title}{suffix}"
             if step and event != "status":
-                header += f" | {self._t('current_step')}：{step}"
+                header += f" | {self._t('current_step')}: {step}"
             text = str(item.get("text") or "").strip()
             if event == "prompt" and step:
                 text = "LongRunner 已发送继续指令。"
@@ -2850,7 +2670,7 @@ class ProjectPanel:
             if usage:
                 self.context_usage_by_tab[title[:24]] = usage
                 blocks = [f"{self._t('context_usage', value=usage)}"] + blocks
-            rendered[title] = "\n\n".join(blocks).strip()[-60000:]
+            rendered[title] = "\n\n".join(blocks).strip()[-CONVERSATION_RENDER_LIMIT_CHARS:]
         return rendered
 
     def _sync_conversation_tabs_v2(self, rendered: dict[str, str]) -> None:
@@ -2858,11 +2678,16 @@ class ProjectPanel:
             rendered = {self._t("current_conversation"): ""}
         if len(rendered) > 1 and self._t("current_conversation") in rendered and not rendered[self._t("current_conversation")].strip():
             rendered = {title: text for title, text in rendered.items() if title != self._t("current_conversation")}
+        rendered = {title: text for title, text in rendered.items() if title[:24] not in self.conversation_recycled_titles and title not in self.conversation_recycled_titles}
         existing = set(self.conversation_tabs.keys())
         wanted = set(rendered.keys())
         for title in existing - wanted:
             widget = self.conversation_tabs.pop(title)
-            self.conversation_notebook.forget(widget.master)
+            self._conversation_widget_signatures.pop(title, None)
+            self._conversation_widget_text_cache.pop(title, None)
+            tab_frame = self._conversation_tab_frame(widget)
+            if tab_frame is not None:
+                self.conversation_notebook.forget(tab_frame)
         for title in rendered:
             if title not in self.conversation_tabs:
                 frame = ttk.Frame(self.conversation_notebook)
@@ -2873,27 +2698,123 @@ class ProjectPanel:
                 self.conversation_notebook.add(frame, text=title[:24])
         for title, text_value in rendered.items():
             widget = self.conversation_tabs[title]
-            current = widget.get("1.0", "end-1c")
-            if current == text_value:
+            value_signature = f"{len(text_value)}:{hash(text_value)}"
+            if self._conversation_widget_signatures.get(title) == value_signature:
+                continue
+            previous = self._conversation_widget_text_cache.get(title, "")
+            delta = _text_append_delta(previous, text_value)
+            if not delta:
+                self._conversation_widget_signatures[title] = value_signature
+                self._conversation_widget_text_cache[title] = text_value
                 continue
             widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            if text_value:
-                widget.insert("1.0", text_value)
+            widget.insert("end", delta)
             widget.configure(state="disabled")
             widget.see("end")
+            self._conversation_widget_signatures[title] = value_signature
+            self._conversation_widget_text_cache[title] = text_value
         self._refresh_context_usage_for_selected_tab()
 
+    def _conversation_tab_frame(self, widget: tk.Widget) -> tk.Widget | None:
+        parent = widget.master
+        while parent is not None:
+            if getattr(parent, "master", None) is self.conversation_notebook:
+                return parent
+            parent = getattr(parent, "master", None)
+        return None
+
+    def request_conversation_refresh(self, *, force: bool = False) -> None:
+        if self._conversation_refresh_pending:
+            self._conversation_refresh_requested = self._conversation_refresh_requested or force
+            return
+        path = self._conversation_path()
+        lang = self._lang()
+        recycled = set(self.conversation_recycled_titles)
+        current_conversation = self._t("current_conversation")
+        conversation_n_label = self._t("conversation_n", n="{n}")
+        current_step_label = self._t("current_step")
+        context_usage_label = self._t("context_usage", value="{value}")
+        self._conversation_refresh_pending = True
+        self._conversation_refresh_requested = False
+
+        def worker() -> None:
+            start = time.perf_counter()
+            with self._conversation_reader_lock:
+                state = dict(self._conversation_reader_state)
+            file_signature, events, next_state = _read_conversation_events_incremental(path, state)
+            render_signature = f"{file_signature}|{lang}|{','.join(sorted(recycled))}"
+            rendered, usage_by_tab, tail = _render_conversation_events_background(
+                events,
+                lang=lang,
+                current_conversation=current_conversation,
+                conversation_n_label=conversation_n_label,
+                current_step_label=current_step_label,
+                context_usage_label=context_usage_label,
+                recycled_titles=recycled,
+            )
+            result = {
+                "signature": render_signature,
+                "rendered": rendered,
+                "usage_by_tab": usage_by_tab,
+                "tail": tail,
+            }
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+            def apply() -> None:
+                ui_start = time.perf_counter()
+                self._conversation_refresh_pending = False
+                signature = str(result["signature"])
+                changed = force or signature != self._last_conversation_signature
+                with self._conversation_reader_lock:
+                    self._conversation_reader_state = dict(next_state)
+                if changed:
+                    self._last_conversation_signature = signature
+                    self.context_usage_by_tab = dict(result["usage_by_tab"])  # type: ignore[arg-type]
+                    self._conversation_file_text_cache_signature = signature
+                    self._conversation_file_text_cache = str(result["tail"])
+                    if self.app.is_panel_visible(self):
+                        rendered_value = dict(result["rendered"])  # type: ignore[arg-type]
+                        if rendered_value:
+                            self._sync_conversation_tabs_v2(rendered_value)
+                        else:
+                            self._sync_conversation_tabs_v2({self._t("current_conversation"): ""})
+                if self._conversation_refresh_requested:
+                    self._conversation_refresh_requested = False
+                    self.request_conversation_refresh(force=True)
+                self.app._perf_record("read.conversation_render", elapsed_ms)
+                self.app._perf_record("ui.conversation_apply", (time.perf_counter() - ui_start) * 1000.0)
+
+            try:
+                self.app.root.after(0, apply)
+            except Exception:
+                self._conversation_refresh_pending = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _render_conversation_file(self, path: Path) -> str:
+        signature = _file_signature(path)
+        if signature == self._conversation_file_text_cache_signature:
+            return self._conversation_file_text_cache
         if not path.exists():
+            self._conversation_file_text_cache_signature = signature
+            self._conversation_file_text_cache = ""
             return ""
-        raw = self._read_tail_text(path, 500000)
+        raw = self._read_tail_text(path, CONVERSATION_EVENT_TAIL_BYTES)
         if not raw:
+            self._conversation_file_text_cache_signature = signature
+            self._conversation_file_text_cache = ""
             return ""
-        lines = [line for line in raw.splitlines() if line.strip()][-120:]
+        lines = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("<!-- LONGRUNNER_EVENT ") or line.startswith("{"):
+                lines.append(line)
+        lines = lines[-CONVERSATION_RENDER_MAX_EVENTS:]
         blocks: list[str] = []
         for line in lines:
             try:
+                if line.startswith("<!-- LONGRUNNER_EVENT ") and line.endswith(" -->"):
+                    line = line[len("<!-- LONGRUNNER_EVENT "):-len(" -->")]
                 item = json.loads(line)
             except Exception:
                 continue
@@ -2910,11 +2831,14 @@ class ProjectPanel:
             suffix = f" [{marker}]" if marker else ""
             header = f"[{ts}] {title}{suffix}"
             if step and event != "status":
-                header += f" | {self._t('current_step')}：{step}"
+                header += f" | {self._t('current_step')}: {step}"
             if event == "prompt" and step:
                 text = "LongRunner 已发送继续指令。"
             blocks.append(f"{header}\n{text}" if text else header)
-        return "\n\n".join(blocks).strip()
+        result = "\n\n".join(blocks).strip()[-CONVERSATION_RENDER_LIMIT_CHARS:]
+        self._conversation_file_text_cache_signature = signature
+        self._conversation_file_text_cache = result
+        return result
 
     def _discover_latest_rollout_from_log(self) -> Path | None:
         log_text = self.log_var.get().strip()
@@ -2937,7 +2861,7 @@ class ProjectPanel:
         rollout = self._discover_latest_rollout_from_log()
         if not rollout:
             return ""
-        raw = self._read_tail_text(rollout, 800000)
+        raw = self._read_tail_text(rollout, 90000)
         if not raw:
             return ""
         texts: list[str] = []
@@ -2974,8 +2898,8 @@ class ProjectPanel:
                 deduped.append(text)
         if not deduped:
             return ""
-        body = "\n\n".join(deduped[-8:])
-        return f"原始 rollout：{rollout}\n\n{body}"
+        body = "\n\n".join(deduped[-4:])[-CONVERSATION_RENDER_LIMIT_CHARS:]
+        return f"原始 rollout: {rollout}\n\n{body}"
 
     def _set_conversation_text(self, text: str) -> None:
         current = self.conversation_text.get("1.0", "end-1c")
@@ -2991,29 +2915,23 @@ class ProjectPanel:
     def _schedule_conversation_poll(self) -> None:
         def tick() -> None:
             try:
-                if self.app.is_ready_for_polling():
+                if self.app.is_ready_for_polling() and self.app.is_panel_visible(self):
                     self._refresh_conversation_meta()
-                    conversation_path = self._conversation_path()
-                    try:
-                        stat = conversation_path.stat()
-                        signature = f"{conversation_path}|{stat.st_mtime_ns}|{stat.st_size}|{self._lang()}"
-                    except Exception:
-                        signature = f"{conversation_path}|missing|{self._lang()}"
-                    if signature == self._last_conversation_signature:
-                        self.app.root.after(1000, tick)
-                        return
-                    self._last_conversation_signature = signature
-                    events = self._read_conversation_events_v2(conversation_path)
-                    rendered = self._render_conversation_events_v2(events)
-                    if rendered:
-                        self._sync_conversation_tabs_v2(rendered)
-                    else:
-                        self._sync_conversation_tabs_v2({self._t("current_conversation"): self._render_rollout_fallback()})
+                    if self.state.running:
+                        self._refresh_plan_progress()
+                    self.request_conversation_refresh()
             except Exception:
                 pass
-            self.app.root.after(1000, tick)
+            panel_count = max(1, len(getattr(self.app, "panels", []) or [self]))
+            scale = 1.0 + max(0, panel_count - 1) * 0.25
+            delay = int(CONVERSATION_POLL_MS * scale)
+            if not self.state.running:
+                delay *= 2
+            if not self.app.is_panel_visible(self):
+                delay *= 4
+            self.app.root.after(delay, tick)
 
-        self.app.root.after(500, tick)
+        self.app.root.after(1200, tick)
 
     def _create_plan_template(self) -> None:
         try:
@@ -3030,7 +2948,7 @@ class ProjectPanel:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
             self.plan_var.set(str(target))
-            self.app._save_settings()
+            self.app.mark_settings_dirty()
             messagebox.showinfo(self._t("log_title"), self._t("plan_created", path=str(target)))
             try:
                 subprocess.Popen(["notepad.exe", str(target)])
@@ -3059,7 +2977,7 @@ class ProjectPanel:
         if str(log_path) != log_text:
             self.log_var.set(str(log_path))
         conversation_text = self.conversation_file_var.get().strip()
-        conversation_path = Path(conversation_text) if conversation_text else (log_path.parent / "conversation.jsonl")
+        conversation_path = Path(conversation_text) if conversation_text else (log_path.parent / "conversation.md")
         if conversation_text and not conversation_path.is_absolute():
             conversation_path = (project / conversation_path).resolve()
             self.conversation_file_var.set(str(conversation_path))
@@ -3070,11 +2988,11 @@ class ProjectPanel:
         run_mode = _normalize_run_mode(self.run_mode_var.get())
         model = self.model_var.get().strip()
         effort = _normalize_effort(self.effort_var.get())
+        fast_mode = bool(self.fast_mode_var.get())
         confirm_policy = _normalize_confirm_policy(self.confirm_policy_var.get())
         project_scope = _normalize_project_scope(self.project_scope_var.get())
+        outside_scope_conflict = _normalize_outside_scope_conflict(self.outside_scope_conflict_var.get())
         network_access = _normalize_network_access(self.network_access_var.get())
-        completion_power_action = _normalize_completion_power_action(self.completion_power_action_var.get())
-        completion_power_delay_minutes = max(0, int(self.completion_power_delay_var.get() or 0))
         project_resolved = project.resolve()
         lock_path = (project_resolved / "tools" / "codex-longrunner" / ".longrunner" / "runner.lock").resolve()
 
@@ -3119,51 +3037,86 @@ class ProjectPanel:
             return
 
         def worker() -> None:
+            started_at = time.time()
             try:
-                _append_gui_log(log_path, f"RUN_WORKER_START: project={project} pid={os.getpid()} mode={run_mode} model={model or '-'} effort={effort} confirmPolicy={confirm_policy} projectScope={project_scope} networkAccess={network_access}")
+                _append_gui_log(log_path, f"RUN_WORKER_START: project={project} pid={os.getpid()} mode={run_mode} model={model or '-'} effort={effort} fastMode={fast_mode} confirmPolicy={confirm_policy} projectScope={project_scope} outsideScopeConflict={outside_scope_conflict} networkAccess={network_access}")
                 assert self.state.stop_event is not None
                 assert self.state.pause_event is not None
-                rc = run_loop(
-                    project_root=project,
-                    plan_path=plan_candidate,
-                    threshold_pct=threshold,
-                    poll_seconds=0.5,
-                    log_path=log_path,
-                    stop_event=self.state.stop_event,
-                    pause_event=self.state.pause_event,
-                    session_base_name=session_name,
-                    session_start_number=session_number,
-                    preflight_summary=preflight_summary,
-                    run_mode=run_mode,
-                    model=model,
-                    effort=effort,
-                    confirm_policy=confirm_policy,
-                    project_scope=project_scope,
-                    network_access=network_access,
-                    conversation_path=conversation_path,
-                    original_plan_path=original_plan,
-                )
+                if run_mode == "ui":
+                    rc = run_ui_loop(
+                        project_root=project,
+                        plan_path=plan_candidate,
+                        threshold_pct=threshold,
+                        poll_seconds=0.5,
+                        log_path=log_path,
+                        stop_event=self.state.stop_event,
+                        pause_event=self.state.pause_event,
+                        session_base_name=session_name,
+                        session_start_number=session_number,
+                        session_name_mode=self.session_name_mode_var.get(),
+                        preflight_summary=preflight_summary,
+                        model=model,
+                        effort=effort,
+                        fast_mode=fast_mode,
+                        confirm_policy=confirm_policy,
+                        project_scope=project_scope,
+                        outside_scope_conflict=outside_scope_conflict,
+                        network_access=network_access,
+                        original_plan_path=original_plan,
+                    )
+                else:
+                    rc = run_loop(
+                        project_root=project,
+                        plan_path=plan_candidate,
+                        threshold_pct=threshold,
+                        poll_seconds=0.5,
+                        log_path=log_path,
+                        stop_event=self.state.stop_event,
+                        pause_event=self.state.pause_event,
+                        session_base_name=session_name,
+                        session_start_number=session_number,
+                        session_name_mode=self.session_name_mode_var.get(),
+                        preflight_summary=preflight_summary,
+                        run_mode=run_mode,
+                        model=model,
+                        effort=effort,
+                        fast_mode=fast_mode,
+                        confirm_policy=confirm_policy,
+                        project_scope=project_scope,
+                        outside_scope_conflict=outside_scope_conflict,
+                        network_access=network_access,
+                        conversation_path=conversation_path,
+                        original_plan_path=original_plan,
+                    )
                 _append_gui_log(log_path, f"RUN_WORKER_EXIT: rc={rc}")
                 if rc == 0:
+                    duration_text = _format_duration(time.time() - started_at)
+                    _append_gui_log(log_path, f"PLAN_COMPLETED_DURATION: {duration_text}")
+                    try:
+                        conversation_path.parent.mkdir(parents=True, exist_ok=True)
+                        with conversation_path.open("a", encoding="utf-8") as handle:
+                            handle.write(f"\n## 计划完成总用时\n\n{duration_text}\n")
+                    except Exception as exc:
+                        _append_gui_log(log_path, f"PLAN_DURATION_WRITE_FAILED: {exc}")
                     self.state.needs_user = False
                     if bool(self.auto_git_backup_on_done_var.get()):
                         self._auto_git_backup(project, log_path)
                     if bool(self.notify_on_plan_done_var.get()):
                         self.app.notify_desktop(self.title(), "项目计划已完成。")
-                    self._schedule_completion_power_action(
-                        completion_power_action,
-                        completion_power_delay_minutes,
-                        log_path,
-                    )
                 elif rc == 1 and bool(self.notify_on_needs_user_var.get()):
                     self.state.needs_user = True
                     self.app.notify_desktop(self.title(), "需要用户批准或接管。")
             except BaseException as exc:
                 err = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-                _append_gui_log(log_path, f"RUN_WORKER_CRASH: {err}")
+                category = _error_category(exc)
+                _append_gui_log(log_path, f"RUN_WORKER_CRASH[{category}]: {err}")
+                err_text = str(exc).strip() or exc.__class__.__name__
                 self.app.root.after(
                     0,
-                    lambda: messagebox.showerror(self._t("error_title"), f"LongRunner stopped:\n{exc}"),
+                    lambda err_text=err_text, category=category: messagebox.showerror(
+                        self._t("error_title"),
+                        f"LongRunner stopped [{category}]:\n{err_text}",
+                    ),
                 )
             finally:
                 _release_run_lock(self.state.lock_handle, lock_path, project)
@@ -3173,6 +3126,7 @@ class ProjectPanel:
                 self.state.stop_event = None
                 self.state.pause_event = None
                 self.state.lock_handle = None
+                self.app.root.after(0, self.app._maybe_schedule_global_completion_power_action)
                 self.app.root.after(0, self._refresh_status)
 
         self.state.running = True
@@ -3218,54 +3172,26 @@ class ProjectPanel:
                 add = self._run_git(["add", "-A"], project, log_path)
                 if add.returncode != 0:
                     _append_gui_log(log_path, f"AUTO_GIT_ADD_FAILED: {add.stderr or add.stdout}")
-                    self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git add 失败。")
+                    self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：git add 失败。")
                     return
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S")
                 commit = self._run_git(["commit", "-m", f"LongRunner backup {stamp}"], project, log_path)
                 if commit.returncode != 0:
                     _append_gui_log(log_path, f"AUTO_GIT_COMMIT_FAILED: {commit.stderr or commit.stdout}")
-                    self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git commit 失败。")
+                    self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：git commit 失败。")
                     return
             else:
                 _append_gui_log(log_path, "AUTO_GIT_NO_CHANGES: pushing current branch only")
             push = self._run_git(["push", "-u", "origin", "HEAD"], project, log_path, timeout=180)
             if push.returncode != 0:
                 _append_gui_log(log_path, f"AUTO_GIT_PUSH_FAILED: {push.stderr or push.stdout}")
-                self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：Git push 失败。")
+                self.app.notify_desktop(self.title(), "项目完成，但自动备份失败：git push 失败。")
                 return
             _append_gui_log(log_path, "AUTO_GIT_DONE: committed and pushed")
-            self.app.notify_desktop(self.title(), "项目完成，已自动提交并推送到私有仓库。")
+            self.app.notify_desktop(self.title(), "项目完成，已自动提交并推送到仓库。")
         except Exception as exc:
             _append_gui_log(log_path, f"AUTO_GIT_CRASH: {exc}")
-            self.app.notify_desktop(self.title(), "项目完成，但自动备份异常。")
-
-    def _schedule_completion_power_action(self, action: str, delay_minutes: int, log_path: Path) -> None:
-        action = _normalize_completion_power_action(action)
-        if action == "none":
-            return
-        delay_seconds = max(0, int(delay_minutes)) * 60
-        _append_gui_log(log_path, f"COMPLETION_POWER_ACTION: action={action} delaySeconds={delay_seconds}")
-
-        def power_worker() -> None:
-            if delay_seconds:
-                time.sleep(delay_seconds)
-            try:
-                if action == "sleep":
-                    subprocess.run(
-                        ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-                        check=False,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                elif action == "shutdown":
-                    subprocess.run(
-                        ["shutdown.exe", "/s", "/t", "0"],
-                        check=False,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-            except Exception as exc:
-                _append_gui_log(log_path, f"COMPLETION_POWER_ACTION_FAILED: {exc}")
-
-        threading.Thread(target=power_worker, daemon=True).start()
+            self.app.notify_desktop(self.title(), "项目完成，但自动备份发生异常。")
 
     def _stop(self) -> None:
         self.request_stop(show_message=True)
@@ -3308,71 +3234,31 @@ class ProjectPanel:
         lang = self.app.language_var.get()
         if _is_traditional_language(lang):
             return (
-                "Codex LongRunner 使用說明",
+                "Codex LongRunner 使用说明",
                 "Codex LongRunner 用法\n\n"
-                "1. 選擇包含 AGENTS.md 的項目根目錄。\n"
-                "2. 首次使用前請在 PowerShell 執行 codex --version；能看到版本號才表示本機 codex CLI 可用。\n"
-                "3. 計劃內容可以直接輸入方案、需求文檔或清單，不要求 - [ ] 格式；LongRunner 會同時保存原始計劃和執行清單，執行時以原始計劃為準。\n"
-                "4. 後台模式：不佔用 Windows 焦點，你可以繼續正常使用電腦；對話輸出區會顯示 prompt、Codex 回覆和背景資訊占用率。\n"
-                "5. Windows UI 驅動模式：更像人工操作 Codex Desktop，通常更容易看到原生對話和上下文占用率，但會佔用 Windows 焦點。\n"
-                "6. Codex Desktop 可視模式：透過 app-server 代理控制，較少佔用焦點，但執行緒可能顯示為 custom，原生上下文占用率不一定顯示。\n"
-                "7. 選擇「計劃完成前完全不打擾」時，LongRunner 會要求 Codex 只在當前項目根目錄內工作；禁止讀取、訪問、掃描、修改其他項目根目錄或項目外文件。若必須越界，必須停止並輸出 NEEDS_USER。\n"
-                "8. 對話記錄預設保存為 conversation.jsonl，也可以自行選擇保存路徑，並可導出 MD/TXT。\n"
-                "9. 上下文閾值觸發新對話前，LongRunner 會先把新學到的項目知識追加到 AGENTS.md，再新建對話繼續。\n"
-                "10. 執行清單全部勾選後，LongRunner 會先做最終審計；若發現殘留問題，會自動把新待辦追加回計劃繼續處理。\n"
-                "11. 暫停接管：當前回合結束後暫停；繼續執行：從暫停狀態恢復；停止運行：當前回合結束後徹底停止。\n\n"
-                "問題反饋：請附截圖和日誌。\n郵箱：xiaojuner_2005@foxmail.com\n微信：F2280417825",
+                "1. 选择包含 AGENTS.md 的项目根目录。\n"
+                "2. 首次使用前在 PowerShell 执行 codex --version；能看到版本号表示本机 codex CLI 可用。\n"
+                "3. 计划内容可直接输入方案、需求文档或清单；LongRunner 会同时保存原始计划和执行清单。\n"
+                "4. 后台模式不占用 Windows 焦点；Windows UI 驱动模式更像人工操作 Codex Desktop，但会占用焦点。\n"
+                "5. 选择“计划完成前完全不打扰”时，Codex 只应在当前项目根目录内工作；必须越界时应停止并输出 NEEDS_USER。\n"
+                "6. 对话记录默认保存为 conversation.md，也可以自选保存路径并导出 MD/TXT。\n"
+                "7. 上下文阈值触发新对话前，LongRunner 会先把新项目知识追加到 AGENTS.md。\n"
+                "8. 执行清单全勾后会先做最终审计；若仍有残留问题，会追加回计划继续处理。\n\n"
+                "问题反馈：请附截图和日志。\n邮箱：xiaojuner_2005@foxmail.com\n微信：F2280417825",
             )
         if _base_language(lang) == "zh":
             return (
                 "Codex LongRunner 使用帮助",
                 "Codex LongRunner 用法\n\n"
                 "1. 选择包含 AGENTS.md 的项目根目录。\n"
-                "2. 首次使用前请在 PowerShell 执行 codex --version；能看到版本号才表示本机 codex CLI 可用。\n"
-                "3. 计划内容可以直接输入方案、需求文档或清单，不要求 - [ ] 格式；LongRunner 会同时保存原始计划和执行清单，执行时以原始计划为准。\n"
-                "4. 后台模式：不占用 Windows 焦点，你可以继续正常使用电脑；对话输出区会显示 prompt、Codex 回复和背景信息占用率。\n"
-                "5. Windows UI 驱动模式：更像人工操作 Codex Desktop，通常更容易看到原生对话和上下文占用率，但会占用 Windows 焦点。\n"
-                "6. Codex Desktop 可视模式：通过 app-server 代理控制，较少占用焦点，但线程可能显示为 custom，原生上下文占用率不一定显示。\n"
-                "7. 选择“计划完成前完全不打扰”时，LongRunner 会要求 Codex 只在当前项目根目录内工作；禁止读取、访问、扫描、修改其他项目根目录或项目外文件。若必须越界，必须停止并输出 NEEDS_USER。\n"
-                "8. 对话记录默认保存为 conversation.jsonl，也可以自行选择保存路径，并可导出 MD/TXT。\n"
-                "9. 上下文阈值触发新对话前，LongRunner 会先把新学到的项目知识追加到 AGENTS.md，再新建对话继续。\n"
-                "10. 执行清单全部勾选后，LongRunner 会先做最终审计；若发现残留问题，会自动把新待办追加回计划继续处理。\n"
-                "11. 暂停接管：当前回合结束后暂停；继续执行：从暂停状态恢复；停止运行：当前回合结束后彻底停止。\n\n"
+                "2. 首次使用前在 PowerShell 执行 codex --version；能看到版本号表示本机 codex CLI 可用。\n"
+                "3. 计划内容可直接输入方案、需求文档或清单；LongRunner 会同时保存原始计划和执行清单。\n"
+                "4. 后台模式不占用 Windows 焦点；Windows UI 驱动模式更像人工操作 Codex Desktop，但会占用焦点。\n"
+                "5. 选择“计划完成前完全不打扰”时，Codex 只应在当前项目根目录内工作；必须越界时应停止并输出 NEEDS_USER。\n"
+                "6. 对话记录默认保存为 conversation.md，也可以自选保存路径并导出 MD/TXT。\n"
+                "7. 上下文阈值触发新对话前，LongRunner 会先把新项目知识追加到 AGENTS.md。\n"
+                "8. 执行清单全勾后会先做最终审计；若仍有残留问题，会追加回计划继续处理。\n\n"
                 "问题反馈：请附截图和日志。\n邮箱：xiaojuner_2005@foxmail.com\n微信：F2280417825",
-            )
-        if _is_chinese_language(lang):
-            if _is_traditional_language(lang):
-                return (
-                    "Codex LongRunner ????",
-                    "Codex LongRunner ??\n\n"
-                    "1. ???? AGENTS.md ???????\n"
-                    "2. ??????? PowerShell ?? codex --version???????????? codex CLI ???\n"
-                    "3. ???????????????????????? - [ ] ????? 20 ??????????????? token ???\n"
-                    "4. ???????? Windows ??????????????????????? LongRunner ??? prompt?Codex ???STEP_DONE / NEEDS_USER???????????????? Codex Desktop ??????????????????\n"
-                    "5. Windows UI ???????????? Codex Desktop ????????????????????????????? Windows ????????????????\n"
-                    "6. Codex Desktop ???????? Codex Desktop ?????? app-server ??????? UI ?????????????????? custom?????????????????\n"
-                    "7. ????????? conversation.jsonl????????????????????????????????????? MD/TXT?\n"
-                    "8. ?????????????????????????????????????????????????\n"
-                    "9. ????????????LongRunner ?????????????? AGENTS.md?????????\n"
-                    "10. ??????????????????????????????????????????????????????\n"
-                    "11. ???????? LongRunner ???????????????\n\n"
-                    "?????????????\n???xiaojuner_2005@foxmail.com\n???F2280417825",
-                )
-            return (
-                "Codex LongRunner ????",
-                "Codex LongRunner ??\n\n"
-                "1. ???? AGENTS.md ???????\n"
-                "2. ??????? PowerShell ?? codex --version???????????? codex CLI ???\n"
-                "3. ???????????????????????? - [ ] ????? 20 ??????????????? token ???\n"
-                "4. ???????? Windows ??????????????????????? LongRunner ??? prompt?Codex ???STEP_DONE / NEEDS_USER???????????????? Codex Desktop ??????????????????\n"
-                "5. Windows UI ???????????? Codex Desktop ????????????????????????????? Windows ?????????????????\n"
-                "6. Codex Desktop ???????? Codex Desktop ?????? app-server ??????? UI ????????????????? custom?????????????????\n"
-                "7. ????????? conversation.jsonl????????????????????????????????????? MD/TXT?\n"
-                "8. ?????????????????????????????????????????????????\n"
-                "9. ????????????LongRunner ?????????????? AGENTS.md?????????\n"
-                "10. ??????????????????????????????????????????????????????\n"
-                "11. ???????? LongRunner ???????????????\n\n"
-                "?????????????\n???xiaojuner_2005@foxmail.com\n???F2280417825",
             )
         return (
             "Codex LongRunner Help",
@@ -3384,7 +3270,7 @@ class ProjectPanel:
             "5. Windows UI driver mode behaves more like a human operating Codex Desktop directly, so it is more likely to preserve the native conversation feel and context meter, but it occupies Windows focus and is not suitable while you are actively using the computer.\n"
             "6. Codex Desktop visible mode opens Codex Desktop and drives it through the app-server proxy. It is less focus-hungry than UI driver mode, but threads may appear as custom, so the native context meter may not appear.\n"
             "7. When Do not interrupt is selected, LongRunner tells Codex to work only inside the current project root. Reading, accessing, scanning, or modifying other project roots or files outside the project is forbidden; if that is required, Codex must stop with NEEDS_USER.\n"
-            "8. Conversation records default to conversation.jsonl, but you can choose the save path. Use Open conversation to view it, or export MD/TXT.\n"
+            "8. Conversation records default to conversation.md, but you can choose the save path. Use Open conversation to view it, or export MD/TXT.\n"
             "9. Changing model or intelligence during a run does not affect the active run. These controls are locked while running and changes take effect on the next run.\n"
             "10. Before context-threshold rotation, LongRunner appends learned project knowledge to AGENTS.md, then continues in a new conversation.\n"
             "11. When the execution checklist is fully checked, LongRunner runs a final audit first. If real issues remain, it appends new checklist items and continues.\n"
@@ -3428,10 +3314,9 @@ class ProjectPanel:
         self.stop_btn.configure(state=("normal" if self.state.running else "disabled"))
         self.model_combo.configure(state=("disabled" if self.state.running else "normal"))
         self.effort_combo.configure(state=("disabled" if self.state.running else "readonly"))
+        self.fast_mode_chk.configure(state=("disabled" if self.state.running else "normal"))
         self.project_scope_combo.configure(state=("disabled" if self.state.running else "readonly"))
         self.network_access_combo.configure(state=("disabled" if self.state.running else "readonly"))
-        self.completion_power_action_combo.configure(state=("disabled" if self.state.running else "readonly"))
-        self.completion_power_delay_spin.configure(state=("disabled" if self.state.running else "normal"))
         self.auto_git_backup_on_done_chk.configure(state=("disabled" if self.state.running else "normal"))
         if self.state.stopping:
             text = self._t("stopping")
@@ -3440,7 +3325,6 @@ class ProjectPanel:
         else:
             text = self._t("running") if self.state.running else self._t("idle")
         self.status_lbl.configure(text=text)
-        self._refresh_conversation_meta()
 
 
 class LongRunnerApp:
@@ -3457,80 +3341,150 @@ class LongRunnerApp:
         self.running_count_var = tk.StringVar(value="")
         self.mobile_url_var = tk.StringVar(value="")
         self.mobile_copy_status_var = tk.StringVar(value="")
+        self._settings_status_var = tk.StringVar(value="")
+        self._settings_dirty = False
+        self._perf_lock = threading.Lock()
+        self._perf_metrics: dict[str, PerfMetric] = {}
+        self._mobile_snapshot_cache: dict = {}
+        self._mobile_snapshot_cache_at = 0.0
+        self._mobile_snapshot_refresh_pending = False
+        self._mobile_snapshot_refresh_requested = False
+        self._mobile_snapshot_dirty = True
+        self._mobile_snapshot_thread_lock = threading.Lock()
+        self._mobile_snapshot_file_cache: dict[str, tuple[str, str]] = {}
         self.mobile_url_raw = ""
+        self.global_completion_power_action_var = tk.StringVar(value=_normalize_completion_power_action(settings.get("global_completion_power_action", "")))
+        self.global_completion_power_delay_var = tk.IntVar(value=max(0, int(settings.get("global_completion_power_delay_minutes") or 0)))
+        self._global_power_action_scheduled = False
+        self._global_power_action_lock = threading.Lock()
         self._poll_resume_at = 0.0
+        self._restore_light_until = 0.0
+        self._process_status_cache = ""
+        self._process_status_cache_at = 0.0
+        self._process_status_refresh_pending = False
+        self._restore_request_poll_pending = False
         self.mobile_server: MobileControlServer | None = None
         self.tray_icon: _WindowsTrayIcon | None = None
         self._hidden_to_tray = False
         self._tray_actions: "queue.Queue[str]" = queue.Queue()
         self._last_restore_request = 0.0
+        self._selected_panel_refresh_after_id: str | None = None
 
         self._configure_stable_theme()
         self._build_ui()
-        self._start_tray_icon()
-        self._poll_tray_actions()
-        self._poll_restore_request()
-        self._load_projects(settings)
-        self._sync_tab_titles()
-        self._start_process_status_poll()
-        self.root.after(120, self._start_mobile_server)
+        self.root.after(40, lambda: self._load_projects(settings))
+        self.root.after(120, self._start_tray_icon)
+        self.root.after(180, self._poll_tray_actions)
+        self.root.after(240, self._poll_restore_request)
+        self.root.after(320, self._start_process_status_poll)
+        self.root.after(500, self._start_mobile_server)
 
     def _start_mobile_server(self) -> None:
-        try:
-            server = MobileControlServer(self)
-            server.start()
-            self.mobile_server = server
-            urls = getattr(server, "urls", [server.url])
-            self.mobile_url_raw = urls[0] if urls else server.url
-            self.mobile_url_var.set("手机控制：" + "  |  ".join(urls))
-        except Exception as exc:
-            self.mobile_url_raw = ""
-            self.mobile_url_var.set(f"Mobile unavailable: {exc}")
+        def worker() -> None:
+            try:
+                server = MobileControlServer(self)
+                server.start()
+                urls = getattr(server, "urls", [server.url])
+
+                def apply() -> None:
+                    self.mobile_server = server
+                    self.mobile_url_raw = urls[0] if urls else server.url
+                    self.mobile_url_var.set("手机控制: " + "  |  ".join(urls))
+
+            except Exception as exc:
+                message = f"Mobile unavailable: {exc}"
+
+                def apply() -> None:
+                    self.mobile_url_raw = ""
+                    self.mobile_url_var.set(message)
+
+            try:
+                self.root.after(0, apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _start_tray_icon(self) -> None:
         try:
-            tray = _WindowsTrayIcon(self, Path("installer/assets/CodexLongRunner.ico").resolve())
+            icon_path = _resource_path("installer/assets/CodexLongRunner.ico")
+            tray = _WindowsTrayIcon(self, icon_path)
             tray.start()
             self.tray_icon = tray
             self.mobile_copy_status_var.set("")
         except Exception as exc:
             self.tray_icon = None
-            self.mobile_copy_status_var.set(f"托盘图标启动失败：{exc}")
+            self.mobile_copy_status_var.set(f"托盘图标启动失败，关闭窗口将直接退出：{exc}")
 
     def enqueue_tray_action(self, action: str) -> None:
         self._tray_actions.put(action)
+        try:
+            self.root.after(0, self._poll_tray_actions)
+        except Exception:
+            pass
 
     def _poll_tray_actions(self) -> None:
-        while True:
+        handled = 0
+        start = time.perf_counter()
+        while handled < 20 and (time.perf_counter() - start) * 1000.0 < UI_TASK_BUDGET_MS:
             try:
                 action = self._tray_actions.get_nowait()
             except queue.Empty:
                 break
+            handled += 1
             if action == "restore":
                 self.restore_from_tray()
             elif action == "exit":
                 self.exit_from_tray()
-        self.root.after(120, self._poll_tray_actions)
+        self._perf_record("ui.tray_actions", (time.perf_counter() - start) * 1000.0)
+        self.root.after(120 if handled else 800, self._poll_tray_actions)
 
     def _poll_restore_request(self) -> None:
-        try:
-            path = _restore_request_path(self.settings_path)
-            if path.exists():
-                value = float(path.read_text(encoding="utf-8").strip() or "0")
-                if value > self._last_restore_request:
-                    self._last_restore_request = value
-                    self.restore_from_tray()
-        except Exception:
-            pass
-        self.root.after(500, self._poll_restore_request)
+        if not self._restore_request_poll_pending:
+            self._restore_request_poll_pending = True
+
+            def worker() -> None:
+                value = 0.0
+                try:
+                    path = _restore_request_path(self.settings_path)
+                    if path.exists():
+                        value = float(path.read_text(encoding="utf-8").strip() or "0")
+                except Exception:
+                    value = 0.0
+
+                def apply() -> None:
+                    self._restore_request_poll_pending = False
+                    if value > self._last_restore_request:
+                        self._last_restore_request = value
+                        self.restore_from_tray()
+
+                try:
+                    self.root.after(0, apply)
+                except Exception:
+                    self._restore_request_poll_pending = False
+
+            threading.Thread(target=worker, daemon=True).start()
+        self.root.after(1000, self._poll_restore_request)
 
     def _get_settings_path(self) -> Path:
         return _default_settings_path()
 
+    def _perf_record(self, name: str, elapsed_ms: float, *, budget_ms: float = UI_TASK_BUDGET_MS) -> None:
+        try:
+            with self._perf_lock:
+                metric = self._perf_metrics.setdefault(name, PerfMetric())
+                metric.add(elapsed_ms, budget_ms)
+        except Exception:
+            pass
+
+    def perf_snapshot(self) -> dict[str, dict[str, object]]:
+        with self._perf_lock:
+            return {name: metric.summary() for name, metric in sorted(self._perf_metrics.items())}
+
     def _load_settings(self) -> dict:
         try:
             if self.settings_path.exists():
-                data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                data = json.loads(self.settings_path.read_text(encoding="utf-8-sig"))
                 return data if isinstance(data, dict) else {}
         except Exception:
             return {}
@@ -3540,13 +3494,25 @@ class LongRunnerApp:
         try:
             data = {
                 "language": self.language_var.get().strip() or "zh",
+                "global_completion_power_action": _normalize_completion_power_action(self.global_completion_power_action_var.get()),
+                "global_completion_power_delay_minutes": int(self.global_completion_power_delay_var.get() or 0),
                 "projects": [p.as_settings() for p in self.panels],
                 "recycled_projects": self.recycled_projects,
             }
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
             self.settings_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._settings_dirty = False
+            self._settings_status_var.set(self._t("settings_saved"))
+            self.root.after(2000, lambda: self._settings_status_var.set(""))
         except Exception:
             pass
+
+    def mark_settings_dirty(self) -> None:
+        self._settings_dirty = True
+        self._settings_status_var.set(self._t("settings_unsaved"))
+
+    def save_settings(self) -> None:
+        self._save_settings()
 
     def _load_language_default(self, settings: dict) -> str:
         lang = str(settings.get("language", "")).strip()
@@ -3556,6 +3522,10 @@ class LongRunnerApp:
         lang = self.language_var.get().strip() or "en"
         base_lang = _base_language(lang)
         text = UI_TEXT.get(base_lang, UI_TEXT["en"]).get(key)
+        if text is None:
+            fallback = FALLBACK_UI_TEXT.get(key)
+            if fallback:
+                text = fallback.get(base_lang) or fallback.get("en")
         if text is None:
             text = UI_TEXT["en"].get(key, key)
         return text.format(**kwargs)
@@ -3615,11 +3585,31 @@ class LongRunnerApp:
         self.stop_all_btn.pack(side="left", **pad)
         self.process_manager_btn = ttk.Button(top, text="", command=self._show_process_manager, width=18)
         self.process_manager_btn.pack(side="right", padx=(6, 10), pady=6)
+        self.save_settings_btn = ttk.Button(top, text="", command=self.save_settings, width=12)
+        self.save_settings_btn.pack(side="right", padx=(6, 0), pady=6)
         self.mobile_btn = ttk.Button(top, text="", command=self._copy_mobile_url, width=12)
         self.mobile_btn.pack(side="right", padx=(6, 0), pady=6)
+        self.refresh_all_btn = ttk.Button(top, text="", command=self._refresh_all_panels, width=12)
+        self.refresh_all_btn.pack(side="right", padx=(6, 0), pady=6)
+
+        global_power = ttk.Frame(self.root)
+        global_power.pack(fill="x")
+        gp_pad = {"padx": 10, "pady": (0, 6)}
+        self.global_completion_power_action_label = ttk.Label(global_power, text="")
+        self.global_completion_power_action_label.pack(side="left", **gp_pad)
+        self.global_completion_power_action_combo = ttk.Combobox(global_power, state="readonly", width=22)
+        self.global_completion_power_action_combo.pack(side="left", padx=(0, 10), pady=(0, 6))
+        self.global_completion_power_action_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_global_completion_power_action_selected())
+        self.global_completion_power_delay_label = ttk.Label(global_power, text="")
+        self.global_completion_power_delay_label.pack(side="left", pady=(0, 6))
+        self.global_completion_power_delay_spin = ttk.Spinbox(global_power, from_=0, to=1440, textvariable=self.global_completion_power_delay_var, width=8)
+        self.global_completion_power_delay_spin.pack(side="left", padx=(8, 0), pady=(0, 6))
+        self.global_completion_power_delay_spin.bind("<FocusOut>", lambda _event: self.mark_settings_dirty())
+        self.global_completion_power_delay_spin.bind("<Return>", lambda _event: self.mark_settings_dirty())
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _event: self._refresh_selected_panel_light())
 
         # Bottom status bar: show which LongRunner processes/panels are running.
         bottom = ttk.Frame(self.root)
@@ -3630,6 +3620,8 @@ class LongRunnerApp:
         self.mobile_status_label.bind("<Button-1>", lambda _event: self._copy_mobile_url())
         self.mobile_copy_status_label = ttk.Label(bottom, textvariable=self.mobile_copy_status_var, foreground="#0f766e", anchor="w")
         self.mobile_copy_status_label.pack(fill="x", padx=10, pady=(0, 2))
+        self.settings_status_label = ttk.Label(bottom, textvariable=self._settings_status_var, foreground="#b45309", anchor="w")
+        self.settings_status_label.pack(fill="x", padx=10, pady=(0, 2))
         self.proc_status_label = ttk.Label(bottom, textvariable=self.proc_status_var, foreground="#444", anchor="w")
         self.proc_status_label.pack(fill="x", padx=10, pady=(0, 8))
 
@@ -3638,7 +3630,9 @@ class LongRunnerApp:
 
     def _on_window_mapped(self, event: tk.Event) -> None:
         if event.widget is self.root:
-            self._poll_resume_at = time.monotonic() + 1.5
+            now = time.monotonic()
+            self._poll_resume_at = now + 1.5
+            self._restore_light_until = now + 2.5
             self._schedule_restore_redraw()
 
     def _on_window_unmapped(self, event: tk.Event) -> None:
@@ -3653,19 +3647,23 @@ class LongRunnerApp:
             return False
         return time.monotonic() >= self._poll_resume_at
 
+    def is_restore_light_phase(self) -> bool:
+        return time.monotonic() < self._restore_light_until
+
+    def is_panel_visible(self, panel: ProjectPanel) -> bool:
+        try:
+            return self.notebook.select() == str(panel.frame)
+        except Exception:
+            return False
+
     def _schedule_restore_redraw(self) -> None:
-        for delay in (20, 80, 180, 420):
-            self.root.after(delay, self._force_restore_redraw)
+        self.root.after(180, self._force_restore_redraw)
 
     def _force_restore_redraw(self) -> None:
         try:
             if self.root.state() == "iconic":
                 return
             self.root.configure(background="#f3f4f6")
-            self.root.update_idletasks()
-            for panel in self.panels:
-                panel.frame.update_idletasks()
-            self.notebook.update_idletasks()
         except Exception:
             pass
 
@@ -3682,7 +3680,12 @@ class LongRunnerApp:
         self.stop_all_btn.configure(text=self._t("stop_all"))
         process_text = self._t("process_manager")
         self.process_manager_btn.configure(text=process_text, width=max(18, len(process_text) + 4))
+        self.save_settings_btn.configure(text=self._t("save_settings"))
         self.mobile_btn.configure(text=self._t("mobile_control"))
+        self.refresh_all_btn.configure(text=self._t("refresh_all"))
+        self.global_completion_power_action_label.configure(text=self._t("global_completion_power_action"))
+        self.global_completion_power_delay_label.configure(text=self._t("global_completion_power_delay"))
+        self._refresh_global_completion_power_action_combo()
         for p in self.panels:
             p._apply_language()
         try:
@@ -3697,7 +3700,69 @@ class LongRunnerApp:
             lang = "en"
         self.language_var.set(lang)
         self._apply_language()
-        self._save_settings()
+        self.mark_settings_dirty()
+
+    def _refresh_all_panels(self) -> None:
+        selected = None
+        try:
+            selected = self.notebook.select()
+        except Exception:
+            selected = None
+        for panel in self.panels:
+            try:
+                if selected and str(panel.frame) == selected:
+                    panel.refresh_visible_panel()
+                else:
+                    panel._lazy_dirty = True
+            except Exception:
+                pass
+        self._refresh_global_process_controls()
+
+    def _refresh_selected_panel_light(self) -> None:
+        if self._selected_panel_refresh_after_id:
+            try:
+                self.root.after_cancel(self._selected_panel_refresh_after_id)
+            except Exception:
+                pass
+            self._selected_panel_refresh_after_id = None
+
+        def refresh() -> None:
+            self._selected_panel_refresh_after_id = None
+            if self.is_restore_light_phase():
+                self._selected_panel_refresh_after_id = self.root.after(800, refresh)
+                return
+            try:
+                selected = self.notebook.select()
+                for panel in self.panels:
+                    if str(panel.frame) == selected:
+                        panel.refresh_visible_panel()
+                        break
+            except Exception:
+                pass
+
+        try:
+            for panel in self.panels:
+                panel._lazy_dirty = True
+        except Exception:
+            pass
+        self._selected_panel_refresh_after_id = self.root.after(220, refresh)
+
+    def _global_completion_power_action_label(self, action: str) -> str:
+        labels = COMPLETION_POWER_ACTION_LABELS[_normalize_completion_power_action(action)]
+        return labels.get(_base_language(self.language_var.get())) or labels.get("en") or action
+
+    def _refresh_global_completion_power_action_combo(self) -> None:
+        labels = [self._global_completion_power_action_label(action) for action in COMPLETION_POWER_ACTION_VALUES]
+        self.global_completion_power_action_combo.configure(values=labels)
+        self.global_completion_power_action_combo.set(self._global_completion_power_action_label(self.global_completion_power_action_var.get()))
+
+    def _on_global_completion_power_action_selected(self) -> None:
+        selected = self.global_completion_power_action_combo.get().strip()
+        for action in COMPLETION_POWER_ACTION_VALUES:
+            if selected == self._global_completion_power_action_label(action):
+                self.global_completion_power_action_var.set(action)
+                break
+        self.mark_settings_dirty()
 
     def _copy_mobile_url(self) -> None:
         url = self.mobile_url_raw.strip()
@@ -3709,10 +3774,14 @@ class LongRunnerApp:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(url)
-        self.mobile_copy_status_var.set("已复制手机控制链接；打不开时请尝试状态栏里的其他地址")
+        self.mobile_copy_status_var.set("已复制手机控制链接；如果打不开，请尝试状态栏里的其他地址")
         self.root.after(2500, lambda: self.mobile_copy_status_var.set(""))
 
     def hide_to_tray(self) -> None:
+        if self.tray_icon is None:
+            messagebox.showwarning("Codex LongRunner", "托盘图标没有启动，无法隐藏到后台。本次将直接退出，避免后台残留占用新版启动。")
+            self.exit_from_tray()
+            return
         self._hidden_to_tray = True
         self.root.withdraw()
         self.mobile_copy_status_var.set(self._t("tray_hidden"))
@@ -3722,13 +3791,15 @@ class LongRunnerApp:
 
     def restore_from_tray(self) -> None:
         self._hidden_to_tray = False
+        now = time.monotonic()
+        self._poll_resume_at = now + 1.5
+        self._restore_light_until = now + 2.5
         self.root.deiconify()
         try:
             self.root.state("normal")
         except Exception:
             pass
-        self.root.lift()
-        self.root.after(80, self.root.focus_force)
+        self.root.after(180, self.root.lift)
 
     def exit_from_tray(self) -> None:
         self.shutdown()
@@ -3759,43 +3830,73 @@ class LongRunnerApp:
         return result.get("value")
 
     def mobile_snapshot(self) -> dict:
+        if self._mobile_snapshot_cache:
+            return dict(self._mobile_snapshot_cache)
+        return {"projects": [], "running_count": 0}
+
+    def _refresh_mobile_snapshot_summary(self) -> None:
+        start = time.perf_counter()
+        projects = list(self.panels)
+        status_labels = {
+            "idle": self._t("idle"),
+            "running": self._t("status_running"),
+            "paused": self._t("status_paused"),
+            "stopping": self._t("status_stopping"),
+        }
+        snapshot_projects: list[dict] = []
+        running_count = 0
+        for index, panel in enumerate(projects):
+            status = "idle"
+            status_label = status_labels["idle"]
+            if panel.state.stopping:
+                status = "stopping"
+                status_label = status_labels["stopping"]
+            elif panel.state.paused:
+                status = "paused"
+                status_label = status_labels["paused"]
+            elif panel.state.running:
+                status = "running"
+                status_label = status_labels["running"]
+                running_count += 1
+            elif panel.state.needs_user:
+                status = "paused"
+                status_label = self._t("status_paused")
+            snapshot_projects.append(
+                {
+                    "index": index,
+                    "title": panel.title(),
+                    "project_root": panel.project_var.get().strip(),
+                    "plan_file": panel.plan_var.get().strip() or "plan.md",
+                    "running": bool(panel.state.running),
+                    "paused": bool(panel.state.paused),
+                    "stopping": bool(panel.state.stopping),
+                    "needs_user": bool(panel.state.needs_user or panel.state.paused),
+                    "status": status,
+                    "status_label": status_label,
+                    "context_usage": panel.context_usage_value_var.get().strip(),
+                    "conversation_tail": "",
+                    "has_detail": bool(panel._conversation_file_text_cache or panel._conversation_widget_text_cache),
+                }
+            )
+        self._mobile_snapshot_cache = {"projects": snapshot_projects, "running_count": running_count}
+        self._mobile_snapshot_cache_at = time.monotonic()
+        self._mobile_snapshot_dirty = False
+        self._perf_record("status.mobile_summary", (time.perf_counter() - start) * 1000.0)
+
+    def mobile_project_detail(self, index: int) -> dict:
         def collect() -> dict:
-            projects = []
-            for index, panel in enumerate(self.panels):
-                status = "idle"
-                status_label = self._t("idle")
-                if panel.state.stopping:
-                    status = "stopping"
-                    status_label = self._t("status_stopping")
-                elif panel.state.paused:
-                    status = "paused"
-                    status_label = self._t("status_paused")
-                elif panel.state.running:
-                    status = "running"
-                    status_label = self._t("status_running")
-                elif panel.state.needs_user:
-                    status = "paused"
-                    status_label = "需要用户处理"
-                conversation_tail = panel._render_conversation_file(panel._conversation_path())
-                if len(conversation_tail) > 6000:
-                    conversation_tail = "...\n" + conversation_tail[-6000:]
-                projects.append(
-                    {
-                        "index": index,
-                        "title": panel.title(),
-                        "project_root": panel.project_var.get().strip(),
-                        "plan_file": panel.plan_var.get().strip() or "plan.md",
-                        "running": bool(panel.state.running),
-                        "paused": bool(panel.state.paused),
-                        "stopping": bool(panel.state.stopping),
-                        "needs_user": bool(panel.state.needs_user or panel.state.paused),
-                        "status": status,
-                        "status_label": status_label,
-                        "context_usage": panel.context_usage_value_var.get().strip(),
-                        "conversation_tail": conversation_tail,
-                    }
-                )
-            return {"projects": projects, "running_count": len([p for p in self.panels if p.state.running])}
+            if index < 0 or index >= len(self.panels):
+                raise ValueError("bad project index")
+            panel = self.panels[index]
+            text = panel._conversation_file_text_cache or panel._current_conversation_text()
+            if len(text) > MOBILE_DETAIL_LIMIT_CHARS:
+                text = "...\n" + text[-MOBILE_DETAIL_LIMIT_CHARS:]
+            return {
+                "index": index,
+                "title": panel.title(),
+                "conversation_tail": text,
+                "context_usage": panel.context_usage_value_var.get().strip(),
+            }
 
         return self._run_on_ui_thread(collect)  # type: ignore[return-value]
 
@@ -3824,12 +3925,14 @@ class LongRunnerApp:
         return self._run_on_ui_thread(control)  # type: ignore[return-value]
 
     def _load_projects(self, settings: dict) -> None:
+        start = time.perf_counter()
         projects = settings.get("projects")
         if not isinstance(projects, list) or not projects:
             projects = [
                 {
                     "project_root": str(Path.cwd()),
                     "plan_file": "plan.md",
+                    "session_name_mode": DEFAULT_SESSION_NAME_MODE,
                     "session_name": "LawFirmCRM",
                     "session_number": 1,
                     "threshold_pct": DEFAULT_THRESHOLD_PCT,
@@ -3841,13 +3944,13 @@ class LongRunnerApp:
                     "effort": "medium",
                     "confirm_policy": DEFAULT_CONFIRM_POLICY,
                     "project_scope": "outside_readonly",
+                    "outside_scope_conflict": DEFAULT_OUTSIDE_SCOPE_CONFLICT,
                     "network_access": DEFAULT_NETWORK_ACCESS,
                     "simple_mode": DEFAULT_SIMPLE_MODE,
-                    "completion_power_action": DEFAULT_COMPLETION_POWER_ACTION,
-                    "completion_power_delay_minutes": DEFAULT_COMPLETION_POWER_DELAY_MINUTES,
                     "notify_on_plan_done": DEFAULT_NOTIFY_ON_PLAN_DONE,
                     "notify_on_needs_user": DEFAULT_NOTIFY_ON_NEEDS_USER,
                     "auto_git_backup_on_done": DEFAULT_AUTO_GIT_BACKUP_ON_DONE,
+                    "fast_mode": DEFAULT_FAST_MODE,
                     "plan_inline": "",
                 }
             ]
@@ -3855,37 +3958,43 @@ class LongRunnerApp:
             for proj in projects:
                 if not isinstance(proj, dict):
                     continue
-                if int(proj.get("threshold_pct") or 0) == 70:
-                    proj["threshold_pct"] = DEFAULT_THRESHOLD_PCT
-                if str(proj.get("model") or "").strip() in {"", "gpt-5.2"}:
-                    proj["model"] = DEFAULT_MODEL
-                if str(proj.get("confirm_policy") or "").strip() in {"", "auto_continue"}:
-                    proj["confirm_policy"] = DEFAULT_CONFIRM_POLICY
-                if str(proj.get("network_access") or "").strip() in {"", "network_disabled"}:
-                    proj["network_access"] = DEFAULT_NETWORK_ACCESS
-                if "simple_mode" not in proj:
-                    proj["simple_mode"] = DEFAULT_SIMPLE_MODE
-                elif proj.get("simple_mode") is True:
-                    proj["simple_mode"] = DEFAULT_SIMPLE_MODE
-                if "completion_power_action" not in proj:
-                    proj["completion_power_action"] = DEFAULT_COMPLETION_POWER_ACTION
-                if "completion_power_delay_minutes" not in proj:
-                    proj["completion_power_delay_minutes"] = DEFAULT_COMPLETION_POWER_DELAY_MINUTES
-                if "notify_on_plan_done" not in proj:
-                    proj["notify_on_plan_done"] = DEFAULT_NOTIFY_ON_PLAN_DONE
-                if "notify_on_needs_user" not in proj:
-                    proj["notify_on_needs_user"] = DEFAULT_NOTIFY_ON_NEEDS_USER
-                if "auto_git_backup_on_done" not in proj:
-                    proj["auto_git_backup_on_done"] = DEFAULT_AUTO_GIT_BACKUP_ON_DONE
 
-        for proj in projects:
+        valid_projects = [proj for proj in projects if isinstance(proj, dict)]
+        if not valid_projects:
+            valid_projects = list(projects)
+        self._bulk_loading_projects = True
+        first = valid_projects[:1]
+        remaining = valid_projects[1:]
+        for proj in first:
             self._add_project(initial=proj, save=False)
-        self._save_settings()
+        self._bulk_loading_projects = False
+        self._apply_language()
+        self._sync_tab_titles()
+        self._refresh_global_process_controls()
+        self._perf_record("startup.load_first_project", (time.perf_counter() - start) * 1000.0)
+        if remaining:
+            self.root.after(PROJECT_LOAD_BATCH_MS, lambda: self._load_projects_batch(remaining))
+
+    def _load_projects_batch(self, projects: list[dict]) -> None:
+        if not projects:
+            self._sync_tab_titles()
+            self._refresh_global_process_controls()
+            return
+        start = time.perf_counter()
+        self._bulk_loading_projects = True
+        try:
+            self._add_project(initial=projects[0], save=False)
+        finally:
+            self._bulk_loading_projects = False
+        self._sync_tab_titles()
+        self._perf_record("startup.load_project_batch", (time.perf_counter() - start) * 1000.0)
+        self.root.after(PROJECT_LOAD_BATCH_MS, lambda: self._load_projects_batch(projects[1:]))
 
     def _add_project(self, *, initial: dict | None = None, save: bool = True) -> None:
         proj = initial or {
             "project_root": str(Path.cwd()),
             "plan_file": "plan.md",
+            "session_name_mode": DEFAULT_SESSION_NAME_MODE,
             "session_name": f"Project{len(self.panels) + 1}",
             "session_number": 1,
             "threshold_pct": DEFAULT_THRESHOLD_PCT,
@@ -3897,21 +4006,23 @@ class LongRunnerApp:
             "effort": "medium",
             "confirm_policy": DEFAULT_CONFIRM_POLICY,
             "project_scope": "outside_readonly",
+            "outside_scope_conflict": DEFAULT_OUTSIDE_SCOPE_CONFLICT,
             "network_access": DEFAULT_NETWORK_ACCESS,
             "simple_mode": DEFAULT_SIMPLE_MODE,
-            "completion_power_action": DEFAULT_COMPLETION_POWER_ACTION,
-            "completion_power_delay_minutes": DEFAULT_COMPLETION_POWER_DELAY_MINUTES,
             "notify_on_plan_done": DEFAULT_NOTIFY_ON_PLAN_DONE,
             "notify_on_needs_user": DEFAULT_NOTIFY_ON_NEEDS_USER,
             "auto_git_backup_on_done": DEFAULT_AUTO_GIT_BACKUP_ON_DONE,
+            "fast_mode": DEFAULT_FAST_MODE,
             "plan_inline": "",
         }
         panel = ProjectPanel(self, self.notebook, proj)
         self.panels.append(panel)
         self.notebook.add(panel.frame, text=panel.title())
         self.notebook.select(panel.frame)
-        self._apply_language()
-        self._sync_tab_titles()
+        if not getattr(self, "_bulk_loading_projects", False):
+            self._apply_language()
+            self._sync_tab_titles()
+            self._refresh_global_process_controls()
         if save:
             self._save_settings()
 
@@ -3991,6 +4102,8 @@ class LongRunnerApp:
         self.resume_all_btn.configure(state=("normal" if any_paused else "disabled"))
         self.stop_all_btn.configure(state=("normal" if any_running else "disabled"))
         self.process_manager_btn.configure(state=("normal" if any_running else "disabled"))
+        self._mobile_snapshot_dirty = True
+        self._refresh_mobile_snapshot_summary()
 
     def _show_process_manager(self) -> None:
         running = self._running_panels()
@@ -4033,23 +4146,45 @@ class LongRunnerApp:
         def tick() -> None:
             try:
                 if self.is_ready_for_polling():
-                    self.proc_status_var.set(self._build_process_status_text())
+                    self._refresh_process_status_async()
                     self._refresh_global_process_controls()
             except Exception:
                 # Never let UI break because status polling failed.
                 pass
-            self.root.after(3000, tick)
+            self.root.after(PROCESS_STATUS_POLL_MS, tick)
 
         self.root.after(1200, tick)
 
-    def _build_process_status_text(self) -> str:
-        # Panel states (per project tab)
-        running_panels = [p.title() for p in self.panels if getattr(p.state, "running", False)]
-        panels_text = " / ".join(running_panels) if running_panels else "-"
+    def _refresh_process_status_async(self) -> None:
+        if self._process_status_refresh_pending:
+            return
+        self._process_status_refresh_pending = True
+        panels_text = " / ".join(p.title() for p in self.panels if getattr(p.state, "running", False)) or "-"
 
-        # OS processes (CodexLongRunner.exe)
-        pids_text = self._get_codex_longrunner_pids_text()
-        return self._t("process_status", panels=panels_text, pids=pids_text)
+        def worker() -> None:
+            start = time.perf_counter()
+            pids_text = self._get_codex_longrunner_pids_text()
+            text = self._t("process_status", panels=panels_text, pids=pids_text)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+            def apply() -> None:
+                ui_start = time.perf_counter()
+                self._process_status_refresh_pending = False
+                self._process_status_cache = text
+                self._process_status_cache_at = time.monotonic()
+                self.proc_status_var.set(text)
+                self._perf_record("scan.process_status", elapsed_ms)
+                self._perf_record("ui.process_status_apply", (time.perf_counter() - ui_start) * 1000.0)
+
+            try:
+                self.root.after(0, apply)
+            except Exception:
+                self._process_status_refresh_pending = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _build_process_status_text(self) -> str:
+        return self._process_status_cache or self._t("process_status", panels="-", pids="-")
 
     def _get_codex_longrunner_pids_text(self) -> str:
         # Use tasklist so this works without extra dependencies (psutil).
@@ -4062,7 +4197,7 @@ class LongRunnerApp:
 
         try:
             proc = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq CodexLongRunner.exe"],
+                ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -4084,11 +4219,53 @@ class LongRunnerApp:
                 continue
             # naive CSV split is fine here because tasklist fields are simple and quoted
             parts = [p.strip().strip('"') for p in line.split('","')]
-            if len(parts) >= 2 and parts[0].lower() == "codexlongrunner.exe":
+            image_name = parts[0].lower()
+            if len(parts) >= 2 and image_name.startswith("codexlongrunner") and image_name.endswith(".exe"):
                 pid = parts[1].strip().strip('"')
                 if pid.isdigit():
                     pids.append(pid)
         return ",".join(pids) if pids else "-"
+
+    def _all_projects_stopped(self) -> bool:
+        return all(not p.state.running and not p.state.stopping for p in self.panels)
+
+    def _schedule_global_completion_power_action_worker(self, action: str, delay_minutes: int) -> None:
+        delay_seconds = max(0, int(delay_minutes)) * 60
+        if delay_seconds:
+            threading.Event().wait(delay_seconds)
+        try:
+            if action == "sleep":
+                subprocess.run(
+                    ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            elif action == "shutdown":
+                subprocess.run(
+                    ["shutdown.exe", "/s", "/t", "0"],
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+        finally:
+            with self._global_power_action_lock:
+                self._global_power_action_scheduled = False
+
+    def _maybe_schedule_global_completion_power_action(self) -> None:
+        action = _normalize_completion_power_action(self.global_completion_power_action_var.get())
+        if action == "none":
+            return
+        if not self._all_projects_stopped():
+            return
+        with self._global_power_action_lock:
+            if self._global_power_action_scheduled:
+                return
+            self._global_power_action_scheduled = True
+        delay_minutes = max(0, int(self.global_completion_power_delay_var.get() or 0))
+        threading.Thread(
+            target=self._schedule_global_completion_power_action_worker,
+            args=(action, delay_minutes),
+            daemon=True,
+        ).start()
 
     def shutdown(self) -> None:
         try:
@@ -4110,9 +4287,22 @@ def main() -> None:
     app_settings = _default_settings_path()
     app_lock = _acquire_app_lock(app_settings)
     if app_lock is None:
+        existing_pid = _read_app_lock_pid(app_settings)
         _write_restore_request(app_settings)
-        if not _restore_existing_app_window():
-            messagebox.showinfo("Codex LongRunner", "Codex LongRunner 已经在后台运行。")
+        restored = _restore_existing_app_window()
+        pid_text = f"（PID {existing_pid}）" if existing_pid else ""
+        if restored:
+            message = (
+                f"Codex LongRunner 已经在运行{pid_text}。\n\n"
+                f"你当前启动的是 v{APP_VERSION}，现有实例已被恢复显示。\n"
+                "如果看到旧版本号，请先退出旧版窗口或托盘图标，再重新打开新版 exe。"
+            )
+        else:
+            message = (
+                f"Codex LongRunner 已经在后台运行{pid_text}。\n\n"
+                f"请先退出现有实例，再重新打开 v{APP_VERSION}。"
+            )
+        messagebox.showinfo("Codex LongRunner", message)
         root.destroy()
         return
     root._longrunner_app_lock = app_lock  # type: ignore[attr-defined]
