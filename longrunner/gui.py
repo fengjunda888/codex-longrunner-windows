@@ -45,10 +45,10 @@ CONVERSATION_EVENT_TAIL_BYTES = 24000
 CONVERSATION_INCREMENTAL_MAX_READ_BYTES = 131072
 CONVERSATION_RENDER_LIMIT_CHARS = 5000
 CONVERSATION_RENDER_MAX_EVENTS = 18
-CONVERSATION_POLL_MS = 12000
-PLAN_PROGRESS_POLL_MS = 15000
-MOBILE_SNAPSHOT_CACHE_SECONDS = 8.0
-PROCESS_STATUS_POLL_MS = 5000
+CONVERSATION_POLL_MS = 30000
+PLAN_PROGRESS_POLL_MS = 40000
+MOBILE_SNAPSHOT_CACHE_SECONDS = 15.0
+PROCESS_STATUS_POLL_MS = 15000
 MOBILE_DETAIL_LIMIT_CHARS = 3000
 UI_TASK_BUDGET_MS = 16.0
 PROJECT_LOAD_BATCH_MS = 90
@@ -2927,10 +2927,17 @@ class ProjectPanel:
                     self.request_conversation_refresh()
             except Exception:
                 pass
+            # When window is minimized or in restore-light phase, aggressively back off polling.
+            if not self.app.is_ready_for_polling() or self.app.is_restore_light_phase():
+                self.app.root.after(max(4000, CONVERSATION_POLL_MS), tick)
+                return
             panel_count = max(1, len(getattr(self.app, "panels", []) or [self]))
             scale = 1.0 + max(0, panel_count - 1) * 0.25
             delay = int(CONVERSATION_POLL_MS * scale)
             if not self.state.running:
+                delay *= 2
+            # If LongRunner is not in foreground and this panel is idle, keep CPU/IO extremely low.
+            if not self.app.is_window_foreground() and not self.state.running:
                 delay *= 2
             if not self.app.is_panel_visible(self):
                 delay *= 4
@@ -3668,7 +3675,19 @@ class LongRunnerApp:
                 return False
         except Exception:
             return False
+        # When LongRunner is not foreground and nothing is running, reduce background impact.
+        if not self.is_window_foreground() and not self._running_panels():
+            return False
         return time.monotonic() >= self._poll_resume_at
+
+    def is_window_foreground(self) -> bool:
+        try:
+            if os.name != "nt":
+                return True
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            return bool(hwnd) and int(hwnd) == int(self.root.winfo_id())
+        except Exception:
+            return True
 
     def is_restore_light_phase(self) -> bool:
         return time.monotonic() < self._restore_light_until
@@ -4170,13 +4189,20 @@ class LongRunnerApp:
     def _start_process_status_poll(self) -> None:
         def tick() -> None:
             try:
-                if self.is_ready_for_polling():
+                running = self._running_panels()
+                if self.is_ready_for_polling() and running:
                     self._refresh_process_status_async()
+                if self.is_ready_for_polling():
                     self._refresh_global_process_controls()
             except Exception:
                 # Never let UI break because status polling failed.
                 pass
-            self.root.after(PROCESS_STATUS_POLL_MS, tick)
+            delay = PROCESS_STATUS_POLL_MS
+            if not self.is_ready_for_polling() or self.is_restore_light_phase():
+                delay = max(delay, PROCESS_STATUS_POLL_MS * 2)
+            elif not self._running_panels():
+                delay = max(delay, PROCESS_STATUS_POLL_MS * 3)
+            self.root.after(delay, tick)
 
         self.root.after(1200, tick)
 
@@ -4222,7 +4248,7 @@ class LongRunnerApp:
 
         try:
             proc = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
+                ["tasklist", "/FI", "IMAGENAME eq CodexLongRunner*.exe", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

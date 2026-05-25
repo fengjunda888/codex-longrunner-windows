@@ -984,6 +984,8 @@ class _AppServerConnection:
         self.stderr_tail: list[str] = []
         self._stderr_last_log_at = 0.0
         self._stderr_suppressed_count = 0
+        self._stdout_raw_suppressed_count = 0
+        self._stdout_raw_last_log_at = 0.0
         self.next_id = 1
         self.thread_usage: dict[str, ThreadContextUsage] = {}
         self.thread_rollout_paths: dict[str, Path] = {}
@@ -1109,7 +1111,18 @@ class _AppServerConnection:
             try:
                 msg = json.loads(line)
             except Exception:
-                _write_log(self.log_path, f"APPSERVER_STDOUT_RAW: {line}")
+                now = time.monotonic()
+                if now - self._stdout_raw_last_log_at >= 30.0:
+                    suffix = (
+                        f" suppressed={self._stdout_raw_suppressed_count}"
+                        if self._stdout_raw_suppressed_count
+                        else ""
+                    )
+                    _write_log(self.log_path, f"APPSERVER_STDOUT_RAW_SAMPLE: {line}{suffix}")
+                    self._stdout_raw_suppressed_count = 0
+                    self._stdout_raw_last_log_at = now
+                else:
+                    self._stdout_raw_suppressed_count += 1
                 continue
             self.queue.put(msg)
 
@@ -1129,7 +1142,7 @@ class _AppServerConnection:
                         self._stderr_suppressed_count = 0
                     _write_log(self.log_path, f"APPSERVER_STDERR: {line}")
                     self._stderr_last_log_at = now
-                elif now - self._stderr_last_log_at >= 10.0:
+                elif now - self._stderr_last_log_at >= 30.0:
                     suffix = f" suppressed={self._stderr_suppressed_count}" if self._stderr_suppressed_count else ""
                     _write_log(self.log_path, f"APPSERVER_STDERR_SAMPLE: {line}{suffix}")
                     self._stderr_suppressed_count = 0
