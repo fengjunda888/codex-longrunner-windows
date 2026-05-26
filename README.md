@@ -157,8 +157,8 @@ You should use clear project rules in `AGENTS.md`, especially for:
 
 If you publish installer-only releases, use names like:
 
-- `CodexLongRunner-Setup-v0.6.69.exe`
-- `CodexLongRunner-v0.6.69.zip`
+- `CodexLongRunner-Setup-v0.6.73.exe`
+- `CodexLongRunner-v0.6.73.zip`
 
 ## Support
 

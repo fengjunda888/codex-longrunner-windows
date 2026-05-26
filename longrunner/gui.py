@@ -25,7 +25,7 @@ from longrunner.mobile_server import MobileControlServer
 LRESULT = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
 HCURSOR = getattr(wintypes, "HCURSOR", wintypes.HANDLE)
 
-APP_VERSION = "0.6.69"
+APP_VERSION = "0.6.73"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -53,14 +53,15 @@ MOBILE_DETAIL_LIMIT_CHARS = 3000
 UI_TASK_BUDGET_MS = 16.0
 PROJECT_LOAD_BATCH_MS = 90
 
-UI_BG = "#eceff4"
-UI_PANEL = "#f7f8fb"
+UI_BG = "#eef2f7"
+UI_PANEL = "#f8fafc"
 UI_CARD = "#ffffff"
-UI_BORDER = "#d9dee8"
-UI_FG_TEXT = "#1f2937"
+UI_BORDER = "#d6dde8"
+UI_FG_TEXT = "#182230"
 UI_MUTED = "#667085"
-UI_ACCENT = "#3b82f6"
-UI_ACCENT_SOFT = "#dbeafe"
+UI_ACCENT = "#111827"
+UI_ACCENT_ACTIVE = "#111827"
+UI_ACCENT_SOFT = "#f1f5f9"
 
 LANGUAGE_VALUES = ("zh", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "pt", "ru")
 LANGUAGE_LABELS = {
@@ -887,6 +888,10 @@ def _default_settings_path() -> Path:
     return Path(base) / "CodexLongRunner" / "settings.json"
 
 
+def _settings_backup_path(settings_path: Path) -> Path:
+    return settings_path.with_suffix(settings_path.suffix + ".bak")
+
+
 def _pid_is_running(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -1323,12 +1328,12 @@ class ProjectPanel:
         self.frame = ttk.Frame(parent)
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(0, weight=1)
-        self.canvas = tk.Canvas(self.frame, highlightthickness=0, borderwidth=0, background="#f3f4f6")
+        self.canvas = tk.Canvas(self.frame, highlightthickness=0, borderwidth=0, background=UI_BG)
         self.v_scroll = ttk.Scrollbar(self.frame, orient="vertical", command=self.canvas.yview)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.v_scroll.grid(row=0, column=1, sticky="ns")
         self.canvas.configure(yscrollcommand=self.v_scroll.set)
-        self.content = ttk.Frame(self.canvas)
+        self.content = ttk.Frame(self.canvas, style="Panel.TFrame", padding=(18, 16))
         self._canvas_window = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
         self.state = RunnerState()
 
@@ -1846,21 +1851,21 @@ class ProjectPanel:
         return wrapped
 
     def _build_ui(self) -> None:
-        pad = {"padx": 10, "pady": 6}
+        pad = {"padx": 8, "pady": 5}
         frm = self.content
 
         row = 0
-        self.project_label = ttk.Label(frm, text="")
+        self.project_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.project_label.grid(row=row, column=0, sticky="w", **pad)
         ttk.Entry(frm, textvariable=self.project_var, width=70).grid(row=row, column=1, sticky="we", **pad)
         self.project_browse_btn = ttk.Button(frm, text="", command=self._pick_project)
         self.project_browse_btn.grid(row=row, column=2, sticky="e", **pad)
 
         row += 1
-        self.plan_label = ttk.Label(frm, text="")
+        self.plan_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.plan_label.grid(row=row, column=0, sticky="w", **pad)
         ttk.Entry(frm, textvariable=self.plan_var, width=70).grid(row=row, column=1, sticky="we", **pad)
-        plan_btns = ttk.Frame(frm)
+        plan_btns = ttk.Frame(frm, style="Panel.TFrame")
         plan_btns.grid(row=row, column=2, sticky="e", **pad)
         self.plan_browse_btn = ttk.Button(plan_btns, text="", command=self._pick_plan)
         self.plan_browse_btn.pack(side="left")
@@ -1869,9 +1874,9 @@ class ProjectPanel:
 
         row += 1
         plan_inline_row = row
-        plan_inline_label_frame = ttk.Frame(frm)
+        plan_inline_label_frame = ttk.Frame(frm, style="Panel.TFrame")
         plan_inline_label_frame.grid(row=plan_inline_row, column=0, sticky="nw", **pad)
-        self.plan_inline_label = ttk.Label(plan_inline_label_frame, text="")
+        self.plan_inline_label = ttk.Label(plan_inline_label_frame, text="", style="Panel.TLabel")
         self.plan_inline_label.pack(anchor="w")
         self.view_plan_btn = ttk.Button(plan_inline_label_frame, text="", command=self._open_plan_viewer)
         self.view_plan_btn.pack(anchor="w", pady=(8, 0))
@@ -1882,17 +1887,17 @@ class ProjectPanel:
             self.plan_inline_text.insert("1.0", self.plan_inline_default)
         self.plan_inline_text.bind("<KeyRelease>", lambda _event: (self._refresh_estimated_time(), self._refresh_plan_progress()))
         self.plan_inline_text.bind("<FocusOut>", lambda _event: self.app.mark_settings_dirty())
-        self.plan_size_hint_lbl = ttk.Label(frm, text="", foreground="#666")
+        self.plan_size_hint_lbl = ttk.Label(frm, text="", style="Muted.TLabel")
         self.plan_size_hint_lbl.grid(row=plan_inline_row + 1, column=1, columnspan=2, sticky="w", padx=10, pady=(0, 4))
-        self.plan_progress_lbl = ttk.Label(frm, textvariable=self.plan_progress_var, foreground="#444")
+        self.plan_progress_lbl = ttk.Label(frm, textvariable=self.plan_progress_var, style="Muted.TLabel")
         self.plan_progress_lbl.grid(row=plan_inline_row + 2, column=1, columnspan=2, sticky="w", padx=10, pady=(0, 4))
         row = plan_inline_row + 2
 
         row += 1
-        self.session_name_label = ttk.Label(frm, text="")
+        self.session_name_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.session_name_label.grid(row=row, column=0, sticky="w", **pad)
         ttk.Entry(frm, textvariable=self.session_name_var, width=40).grid(row=row, column=1, sticky="w", **pad)
-        session_num_box = ttk.Frame(frm)
+        session_num_box = ttk.Frame(frm, style="Panel.TFrame")
         session_num_box.grid(row=row, column=2, sticky="e", **pad)
         self.session_number_label = ttk.Label(session_num_box, text="")
         self.session_number_label.pack(side="left")
@@ -1904,7 +1909,7 @@ class ProjectPanel:
         self._advanced_widgets.append(self.session_number_label)
 
         row += 1
-        self.session_name_mode_label = ttk.Label(frm, text="")
+        self.session_name_mode_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.session_name_mode_label.grid(row=row, column=0, sticky="w", **pad)
         self.session_name_mode_combo = ttk.Combobox(frm, state="readonly", width=44)
         self.session_name_mode_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1912,7 +1917,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.session_name_mode_label, self.session_name_mode_combo])
 
         row += 1
-        self.run_mode_label = ttk.Label(frm, text="")
+        self.run_mode_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.run_mode_label.grid(row=row, column=0, sticky="w", **pad)
         self.run_mode_combo = ttk.Combobox(frm, state="readonly", width=30)
         self.run_mode_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1920,17 +1925,17 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.run_mode_label, self.run_mode_combo])
 
         row += 1
-        self.model_label = ttk.Label(frm, text="")
+        self.model_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.model_label.grid(row=row, column=0, sticky="w", **pad)
         self.model_combo = ttk.Combobox(frm, textvariable=self.model_var, values=MODEL_VALUES, width=30)
         self.model_combo.grid(row=row, column=1, sticky="w", **pad)
         self.model_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_estimate_input_changed())
         self.model_combo.bind("<FocusOut>", lambda _event: self._on_estimate_input_changed())
-        self.estimated_time_lbl = ttk.Label(frm, textvariable=self.estimated_time_var, foreground="#444")
+        self.estimated_time_lbl = ttk.Label(frm, textvariable=self.estimated_time_var, style="Muted.TLabel")
         self.estimated_time_lbl.grid(row=row, column=2, sticky="e", **pad)
 
         row += 1
-        self.effort_label = ttk.Label(frm, text="")
+        self.effort_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.effort_label.grid(row=row, column=0, sticky="w", **pad)
         self.effort_combo = ttk.Combobox(frm, state="readonly", width=30)
         self.effort_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1938,7 +1943,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.effort_label, self.effort_combo])
 
         row += 1
-        self.confirm_policy_label = ttk.Label(frm, text="")
+        self.confirm_policy_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.confirm_policy_label.grid(row=row, column=0, sticky="w", **pad)
         self.confirm_policy_combo = ttk.Combobox(frm, state="readonly", width=44)
         self.confirm_policy_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1946,7 +1951,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.confirm_policy_label, self.confirm_policy_combo])
 
         row += 1
-        self.project_scope_label = ttk.Label(frm, text="")
+        self.project_scope_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.project_scope_label.grid(row=row, column=0, sticky="w", **pad)
         self.project_scope_combo = ttk.Combobox(frm, state="readonly", width=44)
         self.project_scope_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1954,7 +1959,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.project_scope_label, self.project_scope_combo])
 
         row += 1
-        self.outside_scope_conflict_label = ttk.Label(frm, text="")
+        self.outside_scope_conflict_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.outside_scope_conflict_label.grid(row=row, column=0, sticky="w", **pad)
         self.outside_scope_conflict_combo = ttk.Combobox(frm, state="readonly", width=44)
         self.outside_scope_conflict_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1962,7 +1967,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.outside_scope_conflict_label, self.outside_scope_conflict_combo])
 
         row += 1
-        self.network_access_label = ttk.Label(frm, text="")
+        self.network_access_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.network_access_label.grid(row=row, column=0, sticky="w", **pad)
         self.network_access_combo = ttk.Combobox(frm, state="readonly", width=44)
         self.network_access_combo.grid(row=row, column=1, sticky="w", **pad)
@@ -1970,11 +1975,11 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.network_access_label, self.network_access_combo])
 
         row += 1
-        self.threshold_label = ttk.Label(frm, text="")
+        self.threshold_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.threshold_label.grid(row=row, column=0, sticky="w", **pad)
         self.threshold_spin = ttk.Spinbox(frm, from_=10, to=95, textvariable=self.threshold_var, width=10)
         self.threshold_spin.grid(row=row, column=1, sticky="w", **pad)
-        self.context_usage_lbl = ttk.Label(frm, textvariable=self.context_usage_var, foreground="#444")
+        self.context_usage_lbl = ttk.Label(frm, textvariable=self.context_usage_var, style="Muted.TLabel")
         self.context_usage_lbl.grid(row=row, column=1, sticky="e", **pad)
 
         self.preflight_summary_chk = ttk.Checkbutton(frm, text="", variable=self.preflight_summary_var, command=self._on_checkbutton_changed)
@@ -1992,7 +1997,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.notify_on_plan_done_chk, self.notify_on_needs_user_chk, self.auto_git_backup_on_done_chk])
 
         row += 2
-        self.log_label = ttk.Label(frm, text="")
+        self.log_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.log_label.grid(row=row, column=0, sticky="w", **pad)
         self.log_entry = ttk.Entry(frm, textvariable=self.log_var, width=70)
         self.log_entry.grid(row=row, column=1, sticky="we", **pad)
@@ -2001,7 +2006,7 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.log_label, self.log_entry, self.open_log_btn])
 
         row += 1
-        self.conversation_file_label = ttk.Label(frm, text="")
+        self.conversation_file_label = ttk.Label(frm, text="", style="Panel.TLabel")
         self.conversation_file_label.grid(row=row, column=0, sticky="w", **pad)
         self.conversation_file_entry = ttk.Entry(frm, textvariable=self.conversation_file_var, width=70)
         self.conversation_file_entry.grid(row=row, column=1, sticky="we", **pad)
@@ -2010,9 +2015,9 @@ class ProjectPanel:
         self._advanced_widgets.extend([self.conversation_file_label, self.conversation_file_entry, self.conversation_file_browse_btn])
 
         row += 1
-        btn_row = ttk.Frame(frm)
+        btn_row = ttk.Frame(frm, style="Panel.TFrame")
         btn_row.grid(row=row, column=0, columnspan=3, sticky="we", **pad)
-        self.run_btn = ttk.Button(btn_row, text="", command=self._run)
+        self.run_btn = ttk.Button(btn_row, text="", command=self._run, style="Accent.TButton")
         self.run_btn.pack(side="left")
         self.pause_btn = ttk.Button(btn_row, text="", command=self._pause_takeover)
         self.pause_btn.pack(side="left", padx=8)
@@ -2026,13 +2031,13 @@ class ProjectPanel:
         self.help_btn.pack(side="left", padx=8)
 
         row += 1
-        self.status_lbl = ttk.Label(frm, text="", foreground="#444")
+        self.status_lbl = ttk.Label(frm, text="", style="Muted.TLabel")
         self.status_lbl.grid(row=row, column=0, columnspan=3, sticky="w", **pad)
 
         row += 1
-        conversation_label_frame = ttk.Frame(frm)
+        conversation_label_frame = ttk.Frame(frm, style="Panel.TFrame")
         conversation_label_frame.grid(row=row, column=0, sticky="nw", **pad)
-        self.conversation_label = ttk.Label(conversation_label_frame, text="")
+        self.conversation_label = ttk.Label(conversation_label_frame, text="", style="Panel.TLabel")
         self.conversation_label.pack(anchor="w")
         self.view_conversation_btn = ttk.Button(conversation_label_frame, text="", command=self._open_conversation_viewer)
         self.view_conversation_btn.pack(anchor="w", pady=(8, 0))
@@ -2040,12 +2045,12 @@ class ProjectPanel:
         self.conversation_recycle_btn.pack(anchor="w", pady=(8, 0))
         self.conversation_recycle_bin_btn = ttk.Button(conversation_label_frame, text="", command=self._show_conversation_recycle_bin)
         self.conversation_recycle_bin_btn.pack(anchor="w", pady=(8, 0))
-        conversation_header = ttk.Frame(frm)
+        conversation_header = ttk.Frame(frm, style="Panel.TFrame")
         conversation_header.grid(row=row, column=1, columnspan=2, sticky="we", padx=10, pady=(0, 0))
         conversation_header.columnconfigure(1, weight=1)
-        self.conversation_context_lbl = ttk.Label(conversation_header, textvariable=self.context_usage_var, foreground="#444")
+        self.conversation_context_lbl = ttk.Label(conversation_header, textvariable=self.context_usage_var, style="Muted.TLabel")
         self.conversation_context_lbl.grid(row=0, column=0, sticky="w")
-        self.conversation_path_lbl = ttk.Label(conversation_header, textvariable=self.conversation_path_var, foreground="#666")
+        self.conversation_path_lbl = ttk.Label(conversation_header, textvariable=self.conversation_path_var, style="Muted.TLabel")
         self.conversation_path_lbl.grid(row=0, column=1, sticky="we", padx=(18, 8))
         self.open_conversation_btn = ttk.Button(conversation_header, text="", command=self._open_conversation, width=14)
         self.open_conversation_btn.grid(row=0, column=2, sticky="e")
@@ -3498,7 +3503,7 @@ class LongRunnerApp:
             elif action == "exit":
                 self.exit_from_tray()
         self._perf_record("ui.tray_actions", (time.perf_counter() - start) * 1000.0)
-        self.root.after(120 if handled else 800, self._poll_tray_actions)
+        self.root.after(120 if handled else 2000, self._poll_tray_actions)
 
     def _poll_restore_request(self) -> None:
         if not self._restore_request_poll_pending:
@@ -3525,7 +3530,7 @@ class LongRunnerApp:
                     self._restore_request_poll_pending = False
 
             threading.Thread(target=worker, daemon=True).start()
-        self.root.after(1000, self._poll_restore_request)
+        self.root.after(3000, self._poll_restore_request)
 
     def _get_settings_path(self) -> Path:
         return _default_settings_path()
@@ -3545,9 +3550,18 @@ class LongRunnerApp:
     def _load_settings(self) -> dict:
         try:
             if self.settings_path.exists():
-                data = json.loads(self.settings_path.read_text(encoding="utf-8-sig"))
+                raw = self.settings_path.read_text(encoding="utf-8-sig")
+                data = json.loads(raw)
                 return data if isinstance(data, dict) else {}
         except Exception:
+            # Fall back to last known-good backup.
+            try:
+                bak = _settings_backup_path(self.settings_path)
+                if bak.exists():
+                    data = json.loads(bak.read_text(encoding="utf-8-sig"))
+                    return data if isinstance(data, dict) else {}
+            except Exception:
+                pass
             return {}
         return {}
 
@@ -3561,7 +3575,18 @@ class LongRunnerApp:
                 "recycled_projects": self.recycled_projects,
             }
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-            self.settings_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+            tmp = self.settings_path.with_suffix(self.settings_path.suffix + ".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            try:
+                bak = _settings_backup_path(self.settings_path)
+                if self.settings_path.exists():
+                    try:
+                        bak.write_text(self.settings_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+                    except Exception:
+                        pass
+            finally:
+                tmp.replace(self.settings_path)
             self._settings_dirty = False
             self._settings_status_var.set(self._t("settings_saved"))
             self.root.after(2000, lambda: self._settings_status_var.set(""))
@@ -3596,35 +3621,40 @@ class LongRunnerApp:
         try:
             self.root.configure(background=UI_BG)
             style = ttk.Style(self.root)
-            if "clam" in style.theme_names():
+            # Prefer native Windows look; fall back to clam.
+            names = set(style.theme_names() or [])
+            if os.name == "nt" and "vista" in names:
+                style.theme_use("vista")
+            elif "clam" in names:
                 style.theme_use("clam")
             style.configure(".", background=UI_BG, foreground=UI_FG_TEXT, fieldbackground=UI_CARD)
             style.configure("TFrame", background=UI_BG)
-            style.configure("TopBar.TFrame", background=UI_PANEL, relief="flat")
-            style.configure("BottomBar.TFrame", background=UI_PANEL, relief="flat")
+            style.configure("AppShell.TFrame", background=UI_BG)
+            style.configure("Toolbar.TFrame", background=UI_CARD, relief="solid", borderwidth=1)
+            style.configure("Panel.TFrame", background=UI_CARD, relief="solid", borderwidth=1)
+            style.configure("BottomBar.TFrame", background=UI_CARD, relief="solid", borderwidth=1)
             style.configure("TLabel", background=UI_BG, foreground=UI_FG_TEXT)
-            style.configure("Muted.TLabel", background=UI_BG, foreground=UI_MUTED)
-            style.configure("TButton", background=UI_CARD, foreground=UI_FG_TEXT, padding=(10, 6), borderwidth=1, relief="solid")
+            style.configure("Toolbar.TLabel", background=UI_CARD, foreground=UI_FG_TEXT)
+            style.configure("Muted.TLabel", background=UI_CARD, foreground=UI_MUTED)
+            style.configure("Panel.TLabel", background=UI_CARD, foreground=UI_FG_TEXT)
+            style.configure("TButton", background="#ffffff", foreground=UI_FG_TEXT, padding=(12, 7), borderwidth=1, relief="solid")
             style.map(
                 "TButton",
-                background=[("active", "#f1f5f9"), ("disabled", UI_PANEL)],
+                background=[("active", "#f8fafc"), ("disabled", "#f3f4f6")],
                 foreground=[("disabled", "#98a2b3")],
             )
-            style.configure("Accent.TButton", background=UI_ACCENT, foreground="#ffffff", padding=(10, 6), borderwidth=1, relief="solid")
-            style.map(
-                "Accent.TButton",
-                background=[("active", "#2563eb"), ("disabled", "#93c5fd")],
-                foreground=[("disabled", "#e5e7eb")],
-            )
-            style.configure("TCheckbutton", background=UI_BG, foreground=UI_FG_TEXT)
+            # Keep a separate style name for "primary" buttons, but still neutral (no blue).
+            style.configure("Accent.TButton", background="#111827", foreground="#ffffff", padding=(12, 7), borderwidth=1, relief="solid")
+            style.map("Accent.TButton", background=[("active", "#0b1220"), ("disabled", "#9ca3af")])
+            style.configure("TCheckbutton", background=UI_CARD, foreground=UI_FG_TEXT)
             style.configure("TEntry", fieldbackground=UI_CARD, foreground=UI_FG_TEXT, bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER)
             style.configure("TCombobox", fieldbackground=UI_CARD, foreground=UI_FG_TEXT, background=UI_CARD, bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER)
             style.configure("TSpinbox", fieldbackground=UI_CARD, foreground=UI_FG_TEXT, background=UI_CARD, bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER)
             style.configure("TNotebook", background=UI_BG, borderwidth=0)
-            style.configure("TNotebook.Tab", background=UI_PANEL, foreground=UI_MUTED, padding=(12, 6))
+            style.configure("TNotebook.Tab", background=UI_PANEL, foreground=UI_MUTED, padding=(14, 7))
             style.map(
                 "TNotebook.Tab",
-                background=[("selected", UI_CARD), ("active", "#eef2ff")],
+                background=[("selected", UI_CARD), ("active", UI_ACCENT_SOFT)],
                 foreground=[("selected", UI_FG_TEXT), ("active", UI_FG_TEXT)],
             )
         except Exception:
@@ -3635,63 +3665,68 @@ class LongRunnerApp:
         self.root.bind("<Map>", self._on_window_mapped, add="+")
         self.root.bind("<Unmap>", self._on_window_unmapped, add="+")
 
-        top = ttk.Frame(self.root, style="TopBar.TFrame")
-        top.pack(fill="x", padx=14, pady=(12, 8))
+        main = ttk.Frame(self.root, style="AppShell.TFrame")
+        main.pack(fill="both", expand=True, padx=16, pady=14)
+        main.columnconfigure(0, weight=1)
+        main.rowconfigure(2, weight=1)
+
+        top = ttk.Frame(main, style="Toolbar.TFrame", padding=(10, 8))
+        top.pack(fill="x", padx=16, pady=(14, 8))
 
         self.version_label = ttk.Label(top, text=f"v{APP_VERSION}", style="Muted.TLabel")
-        self.version_label.pack(side="left", padx=(10, 4), pady=6)
+        self.version_label.pack(side="left", padx=(2, 10), pady=3)
 
-        self.language_label = ttk.Label(top, text="")
+        self.language_label = ttk.Label(top, text="", style="Toolbar.TLabel")
         self.language_label.pack(side="left", **pad)
         self.language_combo = ttk.Combobox(top, values=[LANGUAGE_LABELS[code] for code in LANGUAGE_VALUES], state="readonly", width=16)
         self.language_combo.pack(side="left", **pad)
         self.language_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_language_changed())
 
-        self.add_btn = ttk.Button(top, text="", command=self._add_project)
+        self.add_btn = ttk.Button(top, text="", command=self._add_project, style="TButton")
         self.add_btn.pack(side="left", **pad)
         self.remove_btn = ttk.Button(top, text="", command=self._remove_project)
         self.remove_btn.pack(side="left", **pad)
         self.recycle_btn = ttk.Button(top, text="", command=self._show_recycle_bin)
         self.recycle_btn.pack(side="left", **pad)
-        self.running_count_label = ttk.Label(top, textvariable=self.running_count_var, foreground="#444")
+        self.running_count_label = ttk.Label(top, textvariable=self.running_count_var, style="Muted.TLabel")
         self.running_count_label.pack(side="left", padx=(18, 6), pady=6)
         self.pause_all_btn = ttk.Button(top, text="", command=lambda: self._control_panels(self._running_panels(), "pause"))
-        self.pause_all_btn.pack(side="left", **pad)
+        self.pause_all_btn.pack(side="left", padx=(10, 4), pady=6)
         self.resume_all_btn = ttk.Button(top, text="", command=lambda: self._control_panels(self._running_panels(), "resume"))
-        self.resume_all_btn.pack(side="left", **pad)
+        self.resume_all_btn.pack(side="left", padx=4, pady=6)
         self.stop_all_btn = ttk.Button(top, text="", command=lambda: self._control_panels(self._running_panels(), "stop"))
-        self.stop_all_btn.pack(side="left", **pad)
+        self.stop_all_btn.pack(side="left", padx=4, pady=6)
         self.process_manager_btn = ttk.Button(top, text="", command=self._show_process_manager, width=18)
         self.process_manager_btn.pack(side="right", padx=(6, 10), pady=6)
         self.save_settings_btn = ttk.Button(top, text="", command=self.save_settings, width=12)
         self.save_settings_btn.pack(side="right", padx=(6, 0), pady=6)
         self.mobile_btn = ttk.Button(top, text="", command=self._copy_mobile_url, width=12)
         self.mobile_btn.pack(side="right", padx=(6, 0), pady=6)
-        self.refresh_all_btn = ttk.Button(top, text="", command=self._refresh_all_panels, width=12, style="Accent.TButton")
+        self.refresh_all_btn = ttk.Button(top, text="", command=self._refresh_all_panels, width=12, style="TButton")
         self.refresh_all_btn.pack(side="right", padx=(6, 0), pady=6)
 
-        global_power = ttk.Frame(self.root, style="TopBar.TFrame")
-        global_power.pack(fill="x", padx=14, pady=(0, 8))
-        gp_pad = {"padx": 10, "pady": (0, 6)}
-        self.global_completion_power_action_label = ttk.Label(global_power, text="")
+        global_power = ttk.Frame(main, style="Toolbar.TFrame", padding=(10, 6))
+        global_power.pack(fill="x", padx=16, pady=(0, 10))
+        gp_pad = {"padx": 8, "pady": 3}
+        self.global_completion_power_action_label = ttk.Label(global_power, text="", style="Toolbar.TLabel")
         self.global_completion_power_action_label.pack(side="left", **gp_pad)
         self.global_completion_power_action_combo = ttk.Combobox(global_power, state="readonly", width=22)
         self.global_completion_power_action_combo.pack(side="left", padx=(0, 10), pady=(0, 6))
         self.global_completion_power_action_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_global_completion_power_action_selected())
-        self.global_completion_power_delay_label = ttk.Label(global_power, text="")
-        self.global_completion_power_delay_label.pack(side="left", pady=(0, 6))
+        self.global_completion_power_delay_label = ttk.Label(global_power, text="", style="Toolbar.TLabel")
+        self.global_completion_power_delay_label.pack(side="left", pady=3)
         self.global_completion_power_delay_spin = ttk.Spinbox(global_power, from_=0, to=1440, textvariable=self.global_completion_power_delay_var, width=8)
         self.global_completion_power_delay_spin.pack(side="left", padx=(8, 0), pady=(0, 6))
         self.global_completion_power_delay_spin.bind("<FocusOut>", lambda _event: self.mark_settings_dirty())
         self.global_completion_power_delay_spin.bind("<Return>", lambda _event: self.mark_settings_dirty())
 
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.notebook = ttk.Notebook(main)
+        self.notebook.pack(fill="both", expand=True, padx=16, pady=(0, 10))
         self.notebook.bind("<<NotebookTabChanged>>", lambda _event: self._refresh_selected_panel_light())
 
         # Bottom status bar: show which LongRunner processes/panels are running.
-        bottom = ttk.Frame(self.root, style="BottomBar.TFrame")
-        bottom.pack(fill="x", padx=14, pady=(0, 10))
+        bottom = ttk.Frame(main, style="BottomBar.TFrame", padding=(10, 7))
+        bottom.pack(fill="x", padx=16, pady=(0, 12))
         self.mobile_status_label = ttk.Label(bottom, textvariable=self.mobile_url_var, foreground=UI_ACCENT, anchor="w")
         self.mobile_status_label.pack(fill="x", padx=10, pady=(0, 2))
         self.mobile_status_label.configure(cursor="hand2")
@@ -3701,9 +3736,9 @@ class LongRunnerApp:
         self.settings_status_label = ttk.Label(bottom, textvariable=self._settings_status_var, foreground="#b45309", anchor="w")
         self.settings_status_label.pack(fill="x", padx=10, pady=(0, 2))
         self.proc_status_label = ttk.Label(bottom, textvariable=self.proc_status_var, style="Muted.TLabel", anchor="w")
-        self.proc_status_label.pack(fill="x", padx=10, pady=(0, 8))
+        self.proc_status_label.pack(fill="x", padx=10, pady=(0, 2))
 
-        self.root.geometry("1180x800")
+        self.root.geometry("1220x820")
         self._apply_language()
 
     def _on_window_mapped(self, event: tk.Event) -> None:
@@ -3753,7 +3788,7 @@ class LongRunnerApp:
         try:
             if self.root.state() == "iconic":
                 return
-            self.root.configure(background="#f3f4f6")
+            self.root.configure(background=UI_BG)
         except Exception:
             pass
 
@@ -4023,54 +4058,66 @@ class LongRunnerApp:
 
     def _load_projects(self, settings: dict) -> None:
         start = time.perf_counter()
-        projects = settings.get("projects")
-        if not isinstance(projects, list) or not projects:
-            projects = [
-                {
-                    "project_root": str(Path.cwd()),
-                    "plan_file": "plan.md",
-                    "session_name_mode": DEFAULT_SESSION_NAME_MODE,
-                    "session_name": "LawFirmCRM",
-                    "session_number": 1,
-                    "threshold_pct": DEFAULT_THRESHOLD_PCT,
-                    "log_file": str(Path.cwd() / "tools" / "codex-longrunner" / ".longrunner" / "run.log"),
-                    "conversation_file": "",
-                    "preflight_summary": True,
-                    "run_mode": "background",
-                    "model": DEFAULT_MODEL,
-                    "effort": "medium",
-                    "confirm_policy": DEFAULT_CONFIRM_POLICY,
-                    "project_scope": "outside_readonly",
-                    "outside_scope_conflict": DEFAULT_OUTSIDE_SCOPE_CONFLICT,
-                    "network_access": DEFAULT_NETWORK_ACCESS,
-                    "simple_mode": DEFAULT_SIMPLE_MODE,
-                    "notify_on_plan_done": DEFAULT_NOTIFY_ON_PLAN_DONE,
-                    "notify_on_needs_user": DEFAULT_NOTIFY_ON_NEEDS_USER,
-                    "auto_git_backup_on_done": DEFAULT_AUTO_GIT_BACKUP_ON_DONE,
-                    "fast_mode": DEFAULT_FAST_MODE,
-                    "plan_inline": "",
-                }
-            ]
-        else:
-            for proj in projects:
-                if not isinstance(proj, dict):
-                    continue
+        try:
+            projects = settings.get("projects")
+            if not isinstance(projects, list) or not projects:
+                projects = [
+                    {
+                        "project_root": str(Path.cwd()),
+                        "plan_file": "plan.md",
+                        "session_name_mode": DEFAULT_SESSION_NAME_MODE,
+                        "session_name": "LawFirmCRM",
+                        "session_number": 1,
+                        "threshold_pct": DEFAULT_THRESHOLD_PCT,
+                        "log_file": str(Path.cwd() / "tools" / "codex-longrunner" / ".longrunner" / "run.log"),
+                        "conversation_file": "",
+                        "preflight_summary": True,
+                        "run_mode": "background",
+                        "model": DEFAULT_MODEL,
+                        "effort": "medium",
+                        "confirm_policy": DEFAULT_CONFIRM_POLICY,
+                        "project_scope": "outside_readonly",
+                        "outside_scope_conflict": DEFAULT_OUTSIDE_SCOPE_CONFLICT,
+                        "network_access": DEFAULT_NETWORK_ACCESS,
+                        "simple_mode": DEFAULT_SIMPLE_MODE,
+                        "notify_on_plan_done": DEFAULT_NOTIFY_ON_PLAN_DONE,
+                        "notify_on_needs_user": DEFAULT_NOTIFY_ON_NEEDS_USER,
+                        "auto_git_backup_on_done": DEFAULT_AUTO_GIT_BACKUP_ON_DONE,
+                        "fast_mode": DEFAULT_FAST_MODE,
+                        "plan_inline": "",
+                    }
+                ]
 
-        valid_projects = [proj for proj in projects if isinstance(proj, dict)]
-        if not valid_projects:
-            valid_projects = list(projects)
-        self._bulk_loading_projects = True
-        first = valid_projects[:1]
-        remaining = valid_projects[1:]
-        for proj in first:
-            self._add_project(initial=proj, save=False)
-        self._bulk_loading_projects = False
-        self._apply_language()
-        self._sync_tab_titles()
-        self._refresh_global_process_controls()
-        self._perf_record("startup.load_first_project", (time.perf_counter() - start) * 1000.0)
-        if remaining:
-            self.root.after(PROJECT_LOAD_BATCH_MS, lambda: self._load_projects_batch(remaining))
+            valid_projects = [proj for proj in projects if isinstance(proj, dict)]
+            if not valid_projects:
+                valid_projects = list(projects)
+
+            self._bulk_loading_projects = True
+            first = valid_projects[:1]
+            remaining = valid_projects[1:]
+            for proj in first:
+                self._add_project(initial=proj, save=False)
+            self._bulk_loading_projects = False
+            self._apply_language()
+            self._sync_tab_titles()
+            self._refresh_global_process_controls()
+            self._perf_record("startup.load_first_project", (time.perf_counter() - start) * 1000.0)
+            if remaining:
+                self.root.after(PROJECT_LOAD_BATCH_MS, lambda: self._load_projects_batch(remaining))
+        except Exception as exc:
+            # Never start with an empty UI due to a load exception.
+            try:
+                self._settings_status_var.set(f"加载项目失败：{exc}")
+            except Exception:
+                pass
+            try:
+                self._bulk_loading_projects = False
+                self._add_project(initial=None, save=False)
+                self._apply_language()
+                self._sync_tab_titles()
+                self._refresh_global_process_controls()
+            except Exception:
+                pass
 
     def _load_projects_batch(self, projects: list[dict]) -> None:
         if not projects:
@@ -4394,7 +4441,7 @@ class LongRunnerApp:
 def main() -> None:
     root = tk.Tk()
     root.withdraw()
-    root.configure(background="#f3f4f6")
+    root.configure(background=UI_BG)
     app_settings = _default_settings_path()
     app_lock = _acquire_app_lock(app_settings)
     if app_lock is None:
