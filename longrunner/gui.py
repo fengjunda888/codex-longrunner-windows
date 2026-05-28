@@ -25,7 +25,7 @@ from longrunner.mobile_server import MobileControlServer
 LRESULT = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
 HCURSOR = getattr(wintypes, "HCURSOR", wintypes.HANDLE)
 
-APP_VERSION = "0.6.73"
+APP_VERSION = "0.6.75"
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -127,6 +127,52 @@ def _read_text_best_effort(path: Path) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+def _resource_path(relative: str) -> str:
+    """
+    Resolve a repository-relative path to an absolute path.
+
+    When packaged by PyInstaller, files are extracted under sys._MEIPASS.
+    """
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    return str((base / relative).resolve())
+
+
+def _is_output_dir_name(name: str) -> bool:
+    lowered = (name or "").strip().lower()
+    return lowered in {"dist", "build", "__pycache__", ".venv", ".venv312"}
+
+
+def _validate_project_root_path(project_root: Path) -> str | None:
+    try:
+        resolved = project_root.resolve()
+    except Exception:
+        resolved = project_root
+
+    name = (resolved.name or "").strip()
+    if _is_output_dir_name(name):
+        parent = str(resolved.parent) if resolved.parent else ""
+        return f"项目根目录不能选输出目录：{resolved}\n\n请改选源码项目根目录（一般是它的上一级）：\n{parent}"
+
+    agents = resolved / "AGENTS.md"
+    if not agents.exists():
+        return f"缺少 AGENTS.md：{resolved}\n\n请选择包含 AGENTS.md 的源码项目根目录。"
+
+    return None
+
+
+def _autofix_project_root(project_root: Path) -> Path:
+    """Best-effort fix for common misconfiguration: picking dist/ as project root."""
+    try:
+        resolved = project_root.resolve()
+    except Exception:
+        resolved = project_root
+    if _is_output_dir_name(resolved.name):
+        parent = resolved.parent
+        if parent and (parent / "AGENTS.md").exists():
+            return parent
+    return project_root
 
 
 def _error_category(exc: BaseException) -> str:
@@ -253,6 +299,7 @@ UI_TEXT = {
         "stop_message": "Stop requested. LongRunner will stop after the current Codex call returns.",
         "log_missing": "Log not found: {path}",
         "missing_agents": "Missing AGENTS.md in: {path}",
+        "invalid_project_root": "Invalid project root:\n{message}",
         "missing_plan": "Missing plan file: {path}",
         "plan_created": "Created plan template: {path}",
         "plan_create_failed": "Failed to create plan: {err}",
@@ -372,6 +419,7 @@ UI_TEXT["zh"].update({
     "stop_message": "已请求停止。LongRunner 会在当前 Codex 调用返回后停止。",
     "log_missing": "找不到日志：{path}",
     "missing_agents": "缺少 AGENTS.md：{path}",
+    "invalid_project_root": "项目根目录无效：\n{message}",
     "missing_plan": "缺少计划文件：{path}",
     "plan_created": "已创建计划模板：{path}",
     "plan_create_failed": "创建计划失败：{err}",
@@ -2192,6 +2240,10 @@ class ProjectPanel:
     def _pick_project(self) -> None:
         p = filedialog.askdirectory()
         if p:
+            err = _validate_project_root_path(Path(p))
+            if err:
+                messagebox.showerror(self._t("error_title"), self._t("invalid_project_root", message=err))
+                return
             self.project_var.set(p)
             if not self.plan_var.get().strip():
                 self.plan_var.set("plan.md")
@@ -3010,6 +3062,10 @@ class ProjectPanel:
             return
 
         project = Path(self.project_var.get().strip())
+        err = _validate_project_root_path(project)
+        if err:
+            messagebox.showerror(self._t("error_title"), self._t("invalid_project_root", message=err))
+            return
         plan = self._resolve_plan_path()
         log_text = self.log_var.get().strip()
         # When running from packaged EXE, cwd may be dist/. Keep default log under the project root.
@@ -3055,6 +3111,7 @@ class ProjectPanel:
                 messagebox.showinfo(self._t("error_title"), self._t("duplicate_running", pid=str(os.getpid())))
                 return
 
+        # (Already validated above, keep a second guard for safety)
         if not (project / "AGENTS.md").exists():
             messagebox.showerror(self._t("error_title"), self._t("missing_agents", path=str(project)))
             return
@@ -3567,6 +3624,11 @@ class LongRunnerApp:
 
     def _save_settings(self) -> None:
         try:
+            for panel in self.panels:
+                err = _validate_project_root_path(Path(panel.project_var.get().strip()))
+                if err:
+                    messagebox.showerror(self._t("error_title"), self._t("invalid_project_root", message=err))
+                    return
             data = {
                 "language": self.language_var.get().strip() or "zh",
                 "global_completion_power_action": _normalize_completion_power_action(self.global_completion_power_action_var.get()),
@@ -4091,6 +4153,29 @@ class LongRunnerApp:
             valid_projects = [proj for proj in projects if isinstance(proj, dict)]
             if not valid_projects:
                 valid_projects = list(projects)
+
+            # Sanitize project roots loaded from settings: avoid dist/ as root.
+            auto_fixed: list[tuple[str, str]] = []
+            for proj in valid_projects:
+                try:
+                    root_text = str(proj.get("project_root", "")).strip()
+                    if root_text:
+                        fixed = _autofix_project_root(Path(root_text))
+                        if str(fixed) != root_text:
+                            auto_fixed.append((root_text, str(fixed)))
+                            proj["project_root"] = str(fixed)
+                except Exception:
+                    pass
+
+            if auto_fixed:
+                try:
+                    msg = "已自动修正项目根目录（不要选 dist/build）： " + "；".join(f"{old} -> {new}" for old, new in auto_fixed[:2])
+                    if len(auto_fixed) > 2:
+                        msg += f" …共 {len(auto_fixed)} 项"
+                    self._settings_status_var.set(msg)
+                    self.root.after(8000, lambda: self._settings_status_var.set(""))
+                except Exception:
+                    pass
 
             self._bulk_loading_projects = True
             first = valid_projects[:1]
