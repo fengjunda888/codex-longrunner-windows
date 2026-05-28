@@ -1,4 +1,4 @@
-__pycache__/
+﻿__pycache__/
 *.py[cod]
 *.pyo
 *.pyd
@@ -26,3 +26,13 @@ Desktop.ini
 
 AGENTS.md
 HANDOFF.md
+
+.venv312/
+
+release/
+
+dist_qt/
+# ---- generated / local only ----
+*.zip
+
+
