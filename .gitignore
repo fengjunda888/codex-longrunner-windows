@@ -35,4 +35,4 @@ dist_qt/
 # ---- generated / local only ----
 *.zip
 
-
+*.exe
