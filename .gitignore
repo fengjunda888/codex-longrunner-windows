@@ -26,3 +26,9 @@ Desktop.ini
 
 AGENTS.md
 HANDOFF.md
+
+.venv312/
+
+release/
+
+dist_qt/
