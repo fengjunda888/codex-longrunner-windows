@@ -1,4 +1,4 @@
-__pycache__/
+﻿__pycache__/
 *.py[cod]
 *.pyo
 *.pyd
@@ -32,3 +32,6 @@ HANDOFF.md
 release/
 
 dist_qt/
+# ---- generated / local only ----
+*.zip
+
