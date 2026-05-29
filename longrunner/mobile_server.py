@@ -5,13 +5,34 @@ import json
 import secrets
 import socket
 import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 
 MOBILE_PORT = 8765
+
+
+_LAN_WARN_LAST_AT = 0.0
+_LAN_WARN_SUPPRESSED = 0
+
+
+def _lan_warn(stage: str, exc: BaseException) -> None:
+    global _LAN_WARN_LAST_AT, _LAN_WARN_SUPPRESSED
+    now = time.monotonic()
+    if now - _LAN_WARN_LAST_AT >= 30.0:
+        suffix = f" suppressed={_LAN_WARN_SUPPRESSED}" if _LAN_WARN_SUPPRESSED else ""
+        print(
+            f"[LongRunner mobile] WARN: lan ip detection failed at {stage}: {type(exc).__name__}: {exc}{suffix}",
+            file=sys.stderr,
+        )
+        _LAN_WARN_LAST_AT = now
+        _LAN_WARN_SUPPRESSED = 0
+    else:
+        _LAN_WARN_SUPPRESSED += 1
 
 
 def _local_lan_ip() -> str:
@@ -37,13 +58,16 @@ def _candidate_lan_ips() -> list[str]:
 
     try:
         add(_local_lan_ip())
-    except Exception:
-        pass
+    except Exception as exc:
+        # Best-effort LAN ip detection.
+        _lan_warn("udp_connect", exc)
+        values = values or []
     try:
         for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             add(str(item[4][0]))
-    except Exception:
-        pass
+    except Exception as exc:
+        _lan_warn("getaddrinfo", exc)
+        values = values or []
     try:
         output = subprocess.check_output(["ipconfig"], text=True, encoding="utf-8", errors="ignore")
         for line in output.splitlines():
@@ -51,8 +75,9 @@ def _candidate_lan_ips() -> list[str]:
                 continue
             _, _, value = line.partition(":")
             add(value)
-    except Exception:
-        pass
+    except Exception as exc:
+        _lan_warn("ipconfig", exc)
+        values = values or []
     return values or ["127.0.0.1"]
 
 

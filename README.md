@@ -73,6 +73,29 @@ codex --version
 5. Choose conversation name, model, effort level, and context threshold.
 6. Click `运行`.
 
+## Build (Packaging)
+
+This repository keeps the legacy Tk UI source for compatibility, but the default release build targets the Qt UI (`qt_entry.py`).
+
+### Build Qt (Default)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-exe.ps1 -UI qt -ProjectRoot .
+```
+
+Outputs:
+
+- `dist_qt\CodexLongRunner.exe` (staging output)
+- `dist\CodexLongRunner-v<version>.exe` (versioned copy)
+
+If `dist\CodexLongRunner.exe` is currently running, the build will warn and skip overwriting it; close the app and re-run to update the main EXE.
+
+### Build Tk (Legacy, Explicit)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-exe.ps1 -UI tk -ProjectRoot .
+```
+
 ## Best Use Case
 
 `Codex LongRunner` is especially useful when you want:

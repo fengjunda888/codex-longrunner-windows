@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,7 +63,7 @@ from qfluentwidgets import (
 from qfluentwidgets.common.config import OptionsConfigItem, OptionsValidator
 import weakref
 
-from longrunner.gui import _default_settings_path
+from longrunner.paths import default_settings_path
 from longrunner.appserver_runner import run_loop
 from longrunner.mobile_server import MobileControlServer
 from longrunner.power import SleepBlocker
@@ -71,11 +72,21 @@ from longrunner.power import SleepBlocker
 def _qt_log_path() -> Path:
     """Dedicated Qt-side log so swallowed UI exceptions are observable."""
     try:
-        base = _default_settings_path().parent
+        base = default_settings_path().parent
         base.mkdir(parents=True, exist_ok=True)
         return base / "qt.log"
     except Exception:
         return Path.cwd() / "qt.log"
+
+def _default_settings_path() -> Path:
+    return default_settings_path()
+
+
+def _qt_log_path_str() -> str:
+    try:
+        return str(_qt_log_path())
+    except Exception:
+        return "qt.log"
 
 
 def _qt_log(msg: str) -> None:
@@ -85,6 +96,40 @@ def _qt_log(msg: str) -> None:
         path.open("a", encoding="utf-8").write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
     except Exception:
         return
+
+
+_QT_WARN_THROTTLE: dict[str, float] = {}
+
+
+def _qt_warn_throttled(key: str, message: str, *, interval_seconds: float = 30.0) -> None:
+    try:
+        now = time.monotonic()
+        last = _QT_WARN_THROTTLE.get(key, 0.0)
+        if now - last >= interval_seconds:
+            _QT_WARN_THROTTLE[key] = now
+            _qt_log(message)
+    except Exception:
+        return
+
+
+def _qt_log_exc(label: str, exc: BaseException) -> None:
+    try:
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+        _qt_log(f"{label}: {type(exc).__name__}: {exc}\n{detail}")
+    except Exception:
+        try:
+            _qt_log(f"{label}: {type(exc).__name__}: {exc}")
+        except Exception:
+            return
+
+
+def _fmt_path_hint(path: Path | None) -> str:
+    try:
+        if path is None:
+            return ""
+        return str(path)
+    except Exception:
+        return ""
 
 
 def _default_log_dir(project_root: Path) -> Path:
@@ -106,8 +151,8 @@ def _default_conversation_path(project_root: Path) -> Path:
 def _ensure_dir_for_file(path: Path) -> Path:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        _qt_log_exc("ENSURE_DIR_FOR_FILE_FAILED", exc)
     return path
 
 
@@ -133,7 +178,12 @@ def _list_conversation_files(conversation_dir: Path) -> list[Path]:
         files = [p for p in conversation_dir.glob("conversation-*.md") if p.is_file()]
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return files
-    except Exception:
+    except Exception as exc:
+        _qt_warn_throttled(
+            "list_conversation_files_failed",
+            f"WARN: list conversation files failed: dir={conversation_dir} err={type(exc).__name__}: {exc}",
+            interval_seconds=60.0,
+        )
         return []
 
 
@@ -221,8 +271,8 @@ class SettingsStore:
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 self.data = loaded if isinstance(loaded, dict) else {}
-            except Exception:
-                _qt_log(f"SETTINGS_LOAD_FAILED: path={self.path}")
+            except Exception as exc:
+                _qt_log_exc("SETTINGS_LOAD_FAILED", exc)
                 self.data = {}
         self.data.setdefault("language", "zh")
         self.data.setdefault("projects", [])
@@ -396,7 +446,12 @@ def _tail_text(path: Path, max_chars: int) -> str:
             except UnicodeDecodeError:
                 continue
         return raw.decode("utf-8", errors="replace")
-    except Exception:
+    except Exception as exc:
+        _qt_warn_throttled(
+            "tail_text_failed",
+            f"WARN: tail text failed: path={path} err={type(exc).__name__}: {exc}",
+            interval_seconds=60.0,
+        )
         return ""
 
 
@@ -406,7 +461,12 @@ def _safe_tail_text(path: Path, max_chars: int) -> str:
         return _tail_text(path, max_chars)
     except KeyboardInterrupt:
         raise
-    except Exception:
+    except Exception as exc:
+        _qt_warn_throttled(
+            "safe_tail_text_failed",
+            f"WARN: safe tail text failed: path={path} err={type(exc).__name__}: {exc}",
+            interval_seconds=60.0,
+        )
         return ""
 
 
@@ -417,7 +477,12 @@ def _read_json_best_effort(path: Path) -> dict:
         raw = path.read_text(encoding="utf-8", errors="replace")
         data = json.loads(raw)
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as exc:
+        _qt_warn_throttled(
+            "read_json_best_effort_failed",
+            f"WARN: read json failed: path={path} err={type(exc).__name__}: {exc}",
+            interval_seconds=60.0,
+        )
         return {}
 
 
@@ -490,7 +555,12 @@ def _decode_longrunner_event_line(line: str) -> dict | None:
             return None
         item = json.loads(line)
         return item if isinstance(item, dict) else None
-    except Exception:
+    except Exception as exc:
+        _qt_warn_throttled(
+            "decode_longrunner_event_failed",
+            f"WARN: decode event failed: err={type(exc).__name__}: {exc}",
+            interval_seconds=60.0,
+        )
         return None
 
 
@@ -499,6 +569,11 @@ def _read_longrunner_events_tail(path: Path, *, max_bytes: int = 180_000, max_ev
         return []
     raw = _tail_text(path, max_bytes)
     if not raw:
+        _qt_warn_throttled(
+            "read_events_tail_empty",
+            f"WARN: conversation tail empty: path={path}",
+            interval_seconds=60.0,
+        )
         return []
     lines: list[str] = []
     for line in raw.splitlines():
@@ -506,10 +581,19 @@ def _read_longrunner_events_tail(path: Path, *, max_bytes: int = 180_000, max_ev
         if s.startswith("<!-- LONGRUNNER_EVENT ") or s.startswith("{"):
             lines.append(s)
     events: list[dict] = []
+    dropped = 0
     for line in lines[-max_events:]:
         item = _decode_longrunner_event_line(line)
         if item:
             events.append(item)
+        else:
+            dropped += 1
+    if dropped:
+        _qt_warn_throttled(
+            "read_events_tail_dropped",
+            f"WARN: conversation events dropped: dropped={dropped} kept={len(events)} path={path}",
+            interval_seconds=60.0,
+        )
     return events
 
 
@@ -530,37 +614,45 @@ def _conversation_title_index(events: list[dict]) -> tuple[dict[str, str], dict[
 
 
 def _render_conversation_events(events: list[dict], *, recycled_titles: set[str]) -> str:
-    title_by_key, _state = _conversation_title_index(events)
-    blocks: list[str] = []
-    active_key = "main"
-    for item in events:
-        ts = str(item.get("ts") or "")
-        event = str(item.get("event") or "")
-        marker = str(item.get("marker") or "").strip()
-        thread_id = str(item.get("thread_id") or "").strip()
-        if event == "thread":
-            thread_id = thread_id or str(item.get("title") or item.get("text") or "").strip()
-            active_key = thread_id or active_key
-        key = thread_id or active_key
-        title = title_by_key.get(key) or ("Current conversation" if key == "main" else key)
-        if title and (title in recycled_titles or title[:24] in recycled_titles):
-            continue
+    try:
+        title_by_key, _state = _conversation_title_index(events)
+        blocks: list[str] = []
+        active_key = "main"
+        for item in events:
+            ts = str(item.get("ts") or "")
+            event = str(item.get("event") or "")
+            marker = str(item.get("marker") or "").strip()
+            thread_id = str(item.get("thread_id") or "").strip()
+            if event == "thread":
+                thread_id = thread_id or str(item.get("title") or item.get("text") or "").strip()
+                active_key = thread_id or active_key
+            key = thread_id or active_key
+            title = title_by_key.get(key) or ("Current conversation" if key == "main" else key)
+            if title and (title in recycled_titles or title[:24] in recycled_titles):
+                continue
 
-        text = str(item.get("text") or "").strip()
-        step = str(item.get("step") or "").strip()
-        if event == "context":
-            continue
-        label = {"prompt": "Prompt", "assistant": "Assistant", "status": "Status"}.get(event, event or "Event")
-        suffix = f" [{marker}]" if marker else ""
-        header = f"[{ts}] {label}{suffix}"
-        if step and event != "status":
-            header += f" | step: {step}"
-        if event == "prompt" and step:
-            text = "LongRunner sent a prompt to Codex."
-        if title and event != "thread":
-            header = f"{header} | thread: {title}"
-        blocks.append(f"{header}\n{text}" if text else header)
-    return "\n\n".join(blocks[-220:]).strip()
+            text = str(item.get("text") or "").strip()
+            step = str(item.get("step") or "").strip()
+            if event == "context":
+                continue
+            label = {"prompt": "Prompt", "assistant": "Assistant", "status": "Status"}.get(event, event or "Event")
+            suffix = f" [{marker}]" if marker else ""
+            header = f"[{ts}] {label}{suffix}"
+            if step and event != "status":
+                header += f" | step: {step}"
+            if event == "prompt" and step:
+                text = "LongRunner sent a prompt to Codex."
+            if title and event != "thread":
+                header = f"{header} | thread: {title}"
+            blocks.append(f"{header}\n{text}" if text else header)
+        return "\n\n".join(blocks[-220:]).strip()
+    except Exception as exc:
+        _qt_warn_throttled(
+            "render_conversation_events_failed",
+            f"WARN: render conversation failed: err={type(exc).__name__}: {exc}",
+            interval_seconds=60.0,
+        )
+        return ""
 
 
 def _collect_plan_todos(plan_text: str) -> list[str]:
@@ -1698,7 +1790,6 @@ class ProjectsPage(QWidget):
         conversation_path_text = str(project.get("conversation_file") or "").strip()
         conversation_path = Path(conversation_path_text) if conversation_path_text else _default_conversation_path(project_root)
         conversation_path = _ensure_dir_for_file(conversation_path)
-        conversation_dir = _default_conversation_dir(project_root)
 
         stop_event = threading.Event()
         pause_event = threading.Event()
@@ -1737,11 +1828,15 @@ class ProjectsPage(QWidget):
                     network_access=str(project.get("network_access") or "network_enabled"),
                     outside_scope_conflict=str(project.get("outside_scope_conflict") or "pause"),
                     conversation_path=conversation_path if conversation_path_text else None,
-                    conversation_dir=conversation_dir,
                 )
-                state.last_status = "Finished"
+                rc_int = int(rc) if rc is not None else 1
+                if rc_int == 0:
+                    state.last_status = "Finished"
+                else:
+                    state.last_status = f"Exited {rc_int} (qt.log: {_qt_log_path_str()}; run.log: {_fmt_path_hint(log_path)})"
             except Exception as exc:
-                state.last_status = f"Crash: {exc}"
+                _qt_log_exc("RUN_LOOP_CRASH", exc)
+                state.last_status = f"Crash: {exc} (qt.log: {_qt_log_path_str()}; run.log: {_fmt_path_hint(log_path)})"
                 rc = 1
             finally:
                 try:
@@ -1758,6 +1853,11 @@ class ProjectsPage(QWidget):
                     self.runner_finished.emit(index, int(rc))
                 except Exception:
                     _qt_log("RUNNER_FINISHED_SIGNAL_FAILED")
+                # Ensure the runner thread never silently dies without leaving a final breadcrumb.
+                try:
+                    _qt_log(f"RUNNER_THREAD_EXIT: index={index} rc={rc}")
+                except Exception:
+                    pass
 
         thread = threading.Thread(target=worker, daemon=True)
         state.thread = thread
@@ -2659,12 +2759,19 @@ class QtAppController:
         projects = self.store.projects
         project = projects[index] if 0 <= index < len(projects) else {}
         name = project_title(project)
+        state = self.projects_page.runners.get(index)
+        extra = ""
+        try:
+            if state and state.log_path:
+                extra = f" (run.log: {state.log_path})"
+        except Exception:
+            extra = ""
         if rc == 0 and bool(project.get("notify_on_plan_done", True)):
-            self._tray_notify("Project completed", f"{name} finished.")
+            self._tray_notify("Project completed", f"{name} finished.{extra}")
         elif rc == 1 and bool(project.get("notify_on_needs_user", True)):
-            self._tray_notify("Needs approval", f"{name} needs your input.")
+            self._tray_notify("Needs approval", f"{name} needs your input.{extra}")
         elif rc not in (0, 1):
-            self._tray_notify("Project error", f"{name} exited with code {rc}.")
+            self._tray_notify("Project error", f"{name} exited with code {rc}.{extra}")
 
     def _tray_notify(self, title: str, message: str) -> None:
         if self.tray is None:
@@ -2684,7 +2791,8 @@ class QtAppController:
                 urls = getattr(server, "urls", [server.url])
                 if self.tray is not None and bool(self.store.data.get("tray_toast_startup", False)):
                     self.tray.showMessage("Mobile control", "\n".join(urls[:2]), QSystemTrayIcon.MessageIcon.Information, 2400)
-            except Exception:
+            except Exception as exc:
+                _qt_log_exc("MOBILE_SERVER_START_FAILED", exc)
                 self.mobile_server = None
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2806,6 +2914,8 @@ class QtAppController:
                     subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], check=False, creationflags=subprocess.CREATE_NO_WINDOW)
                 elif action == "shutdown":
                     subprocess.run(["shutdown.exe", "/s", "/t", "0"], check=False, creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception as exc:
+                _qt_log_exc("GLOBAL_COMPLETION_ACTION_FAILED", exc)
             finally:
                 with self._global_action_lock:
                     self._global_action_scheduled = False

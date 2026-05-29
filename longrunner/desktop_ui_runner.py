@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Optional
 
@@ -81,6 +82,17 @@ user32.SetClipboardData.restype = ctypes.c_void_p
 
 class DesktopUiError(RuntimeError):
     pass
+
+
+_WARN_THROTTLE: dict[str, float] = {}
+
+
+def _warn_throttled(log_path: Path, key: str, message: str, *, interval_seconds: float = 30.0) -> None:
+    now = time.monotonic()
+    last = _WARN_THROTTLE.get(key, 0.0)
+    if now - last >= interval_seconds:
+        _WARN_THROTTLE[key] = now
+        _write_log(log_path, message)
 
 
 def _ui_wait(seconds: float) -> None:
@@ -207,13 +219,20 @@ def _sessions_root() -> Path:
     return Path.home() / ".codex" / "sessions"
 
 
-def _newest_rollout() -> Optional[Path]:
+def _newest_rollout(log_path: Path | None = None) -> Optional[Path]:
     root = _sessions_root()
     if not root.exists():
         return None
     try:
         candidates = sorted(root.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-    except Exception:
+    except Exception as exc:
+        if log_path is not None:
+            _warn_throttled(
+                log_path,
+                "newest_rollout_scan_failed",
+                f"WARN: rollout scan failed: {type(exc).__name__}: {exc}",
+                interval_seconds=60.0,
+            )
         return None
     return candidates[0] if candidates else None
 
@@ -228,7 +247,7 @@ def _rollout_stamp(path: Optional[Path]) -> tuple[int, int]:
         return (0, 0)
 
 
-def _extract_agent_text(path: Path, start_size: int) -> str:
+def _extract_agent_text(path: Path, start_size: int, log_path: Path | None = None) -> str:
     try:
         stat = path.stat()
         if stat.st_size <= start_size:
@@ -236,7 +255,14 @@ def _extract_agent_text(path: Path, start_size: int) -> str:
         with path.open("rb") as handle:
             handle.seek(max(0, start_size))
             data = handle.read(4_000_000)
-    except Exception:
+    except Exception as exc:
+        if log_path is not None:
+            _warn_throttled(
+                log_path,
+                "extract_agent_text_io_failed",
+                f"WARN: rollout read failed: path={path} error={type(exc).__name__}: {exc}",
+                interval_seconds=60.0,
+            )
         return ""
 
     texts: list[str] = []
@@ -262,6 +288,7 @@ def _extract_agent_text(path: Path, start_size: int) -> str:
             for child in value:
                 collect(child)
 
+    bad_json = 0
     for line in data.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
@@ -269,7 +296,15 @@ def _extract_agent_text(path: Path, start_size: int) -> str:
         try:
             collect(json.loads(line))
         except Exception:
+            bad_json += 1
             continue
+    if bad_json and log_path is not None:
+        _warn_throttled(
+            log_path,
+            "extract_agent_text_bad_json",
+            f"WARN: rollout json parse errors: count={bad_json} path={path}",
+            interval_seconds=120.0,
+        )
 
     deduped: list[str] = []
     for text in texts:
@@ -300,7 +335,7 @@ def _wait_for_ui_turn(
             raise DesktopUiError("Stop requested while waiting for Codex Desktop UI turn")
         if _wait_if_paused(pause_event, stop_event, log_path):
             raise DesktopUiError("Stop requested while Codex Desktop UI turn was paused")
-        newest = _newest_rollout()
+        newest = _newest_rollout(log_path)
         if newest and (active_path is None or newest.stat().st_mtime_ns >= _rollout_stamp(active_path)[0]):
             if active_path != newest:
                 active_path = newest
@@ -313,15 +348,22 @@ def _wait_for_ui_turn(
         if stamp != last_stamp:
             last_stamp = stamp
             last_activity_at = time.time()
-            text = _extract_agent_text(active_path, start_size) if active_path else ""
+            text = _extract_agent_text(active_path, start_size, log_path) if active_path else ""
             saw_output = saw_output or bool(text)
 
-        text = _extract_agent_text(active_path, start_size) if active_path else ""
+        text = _extract_agent_text(active_path, start_size, log_path) if active_path else ""
         if text and not _is_non_action_echo(text, step_text):
             saw_output = True
         if saw_output and time.time() - last_activity_at >= stable_seconds:
             _write_log(log_path, f"UI_TURN_STABLE_DONE: chars={len(text)} stableSeconds={stable_seconds}")
             return text
+        if not saw_output and time.time() - last_activity_at >= 60.0:
+            _warn_throttled(
+                log_path,
+                "wait_for_ui_turn_no_output",
+                f"WARN: no rollout output yet: active={active_path} startSize={start_size} stableSeconds={stable_seconds}",
+                interval_seconds=60.0,
+            )
         if _interruptible_wait(1.0, pause_event, stop_event, log_path):
             raise DesktopUiError("Stop requested while waiting for Codex Desktop UI turn")
 
@@ -359,6 +401,16 @@ def _latest_tokens_for_project(project_root: Path) -> int:
         finally:
             con.close()
     except Exception:
+        # Token lookup is best-effort; never fail the run. Leave breadcrumbs in project log.
+        try:
+            _warn_throttled(
+                _default_log_path(project_root),
+                "tokens_lookup_failed",
+                f"WARN: token lookup failed: db={db_path}",
+                interval_seconds=60.0,
+            )
+        except Exception:
+            pass
         return -1
 
 
@@ -377,7 +429,7 @@ def _send_and_wait(
         if _event_is_set(stop_event):
             raise DesktopUiError("Stop requested before Codex Desktop UI turn")
         try:
-            before = _newest_rollout()
+            before = _newest_rollout(log_path)
             before_size = _rollout_stamp(before)[1]
             _focus_codex_window(log_path)
             if new_thread:
@@ -463,29 +515,52 @@ def run_ui_loop(
     network_access: str = "network_disabled",
     outside_scope_conflict: str = "pause",
     original_plan_path: Path | None = None,
+    **unexpected_kwargs: object,
 ) -> int:
-    project_root = project_root.resolve()
-    plan_path = _ensure_plan_path(project_root, plan_path)
-    if original_plan_path is None:
-        original_plan_path = _default_original_plan_path(plan_path)
-        if not original_plan_path.exists():
-            original_plan_path = plan_path
-    else:
-        original_plan_path = _ensure_plan_path(project_root, original_plan_path)
-    if not (session_base_name or "").strip():
-        session_base_name = project_root.name
-    session_name_mode = _normalize_session_name_mode(session_name_mode)
+    if unexpected_kwargs:
+        keys = ", ".join(sorted(map(str, unexpected_kwargs.keys())))
+        _write_log(log_path, f"FATAL: run_ui_loop() received unexpected kwargs: {keys}")
+        _write_conversation_event(
+            log_path,
+            "status",
+            f"启动失败：run_ui_loop() 收到不支持的参数：{keys}。这通常是 GUI/runner 版本不匹配，请更新 EXE 或重新打包。",
+            marker="NEEDS_USER",
+        )
+        return 2
+    try:
+        project_root = project_root.resolve()
+        plan_path = _ensure_plan_path(project_root, plan_path)
+        if original_plan_path is None:
+            original_plan_path = _default_original_plan_path(plan_path)
+            if not original_plan_path.exists():
+                original_plan_path = plan_path
+        else:
+            original_plan_path = _ensure_plan_path(project_root, original_plan_path)
+        if not (session_base_name or "").strip():
+            session_base_name = project_root.name
+        session_name_mode = _normalize_session_name_mode(session_name_mode)
 
-    agents_path = project_root / "AGENTS.md"
-    if not agents_path.exists():
-        _write_log(log_path, f"FATAL: missing AGENTS.md at {agents_path}")
-        return 2
-    if not plan_path.exists():
-        _write_log(log_path, f"FATAL: missing plan at {plan_path}")
-        return 2
-    if not original_plan_path.exists():
-        _write_log(log_path, f"FATAL: missing original plan at {original_plan_path}")
-        return 2
+        agents_path = project_root / "AGENTS.md"
+        if not agents_path.exists():
+            _write_log(log_path, f"FATAL: missing AGENTS.md at {agents_path}")
+            return 2
+        if not plan_path.exists():
+            _write_log(log_path, f"FATAL: missing plan at {plan_path}")
+            return 2
+        if not original_plan_path.exists():
+            _write_log(log_path, f"FATAL: missing original plan at {original_plan_path}")
+            return 2
+    except BaseException as exc:
+        category = _ui_error_category(exc)
+        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+        _write_log(log_path, f"FATAL: unhandled exception in run_ui_loop preflight: {type(exc).__name__}: {exc}\n{tb}")
+        _write_conversation_event(
+            log_path,
+            "status",
+            f"运行异常（{category}）：{type(exc).__name__}: {exc}",
+            marker="NEEDS_USER",
+        )
+        return 3
 
     stop_at = int(258000 * (threshold_pct / 100.0))
     confirm_policy = confirm_policy if confirm_policy in {"auto_continue", "pause", "no_interrupt"} else "auto_continue"

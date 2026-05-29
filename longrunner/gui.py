@@ -115,8 +115,8 @@ def _configure_text_widget(widget: tk.Text) -> None:
             relief="solid",
             borderwidth=1,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _append_app_log(f"WARN: configure text widget failed: {type(exc).__name__}: {exc}")
 
 
 def _read_text_best_effort(path: Path) -> str:
@@ -784,8 +784,12 @@ class _WindowsTrayIcon:
             hicon = self.shell32.ExtractIconW(None, exe_path, 0)
             if hicon:
                 return hicon
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(
+                f"WARN: tray icon extract failed: {type(exc).__name__}: {exc}",
+                key="tray_icon_extract",
+                min_interval_seconds=60.0,
+            )
         return self.user32.LoadIconW(None, ctypes.c_wchar_p(self.IDI_APPLICATION))
 
     def _show_menu(self) -> None:
@@ -932,8 +936,10 @@ def _hidden_creationflags() -> int:
 
 
 def _default_settings_path() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "CodexLongRunner" / "settings.json"
+    # Backward-compatible alias; Tk code historically imported this local name.
+    from longrunner.paths import default_settings_path
+
+    return default_settings_path()
 
 
 def _settings_backup_path(settings_path: Path) -> Path:
@@ -983,18 +989,60 @@ def _write_run_lock(lock_path: Path, project: Path, status: str) -> None:
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         lock_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as exc:
+        _append_app_log(f"WARN: write run lock failed: path={lock_path} project={project} status={status} err={type(exc).__name__}: {exc}")
 
 
-def _append_gui_log(log_path: Path, msg: str) -> None:
+def _append_gui_log(log_path: Path, msg: str, *, include_traceback: bool = False) -> None:
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"[{stamp}] GUI: {msg}\n")
+            detail = msg.replace("\r", "\\r").replace("\n", "\\n")
+            if include_traceback:
+                detail_tb = traceback.format_exc().strip()
+                if detail_tb and detail_tb != "NoneType: None":
+                    detail += " | tb=" + detail_tb.replace("\r", "\\r").replace("\n", "\\n")
+            handle.write(f"[{stamp}] GUI: {detail}\n")
     except Exception:
-        pass
+        return
+
+
+_APP_LOG_THROTTLE: dict[str, float] = {}
+
+
+def _append_app_log(
+    msg: str,
+    *,
+    key: str | None = None,
+    min_interval_seconds: float = 10.0,
+    include_traceback: bool = False,
+) -> None:
+    """Best-effort logging for GUI-side warnings when per-project log_path is unavailable.
+
+    Throttles by `key` to avoid log spam from high-frequency UI callbacks.
+    """
+    try:
+        now = time.monotonic()
+        if key:
+            last = _APP_LOG_THROTTLE.get(key, 0.0)
+            if now - last < float(min_interval_seconds):
+                return
+            _APP_LOG_THROTTLE[key] = now
+
+        settings_path = _default_settings_path()
+        log_path = settings_path.with_name("gui.log")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        detail = msg.replace("\r", "\\r").replace("\n", "\\n")
+        if include_traceback:
+            detail_tb = traceback.format_exc().strip()
+            if detail_tb and detail_tb != "NoneType: None":
+                detail += " | tb=" + detail_tb.replace("\r", "\\r").replace("\n", "\\n")
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"[{stamp}] {detail}\n")
+    except Exception:
+        return
 
 
 def _format_duration(seconds: float) -> str:
@@ -1048,12 +1096,12 @@ def _release_run_lock(handle: object | None, lock_path: Path, project: Path) -> 
         handle.flush()
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    except Exception:
-        pass
+    except Exception as exc:
+        _append_app_log(f"WARN: release run lock failed: path={lock_path} project={project} err={type(exc).__name__}: {exc}")
     try:
         handle.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        _append_app_log(f"WARN: run lock handle close failed: path={lock_path} err={type(exc).__name__}: {exc}")
 
 
 def _acquire_app_lock(settings_path: Path) -> object | None:
@@ -1095,8 +1143,8 @@ def _write_restore_request(settings_path: Path) -> None:
         path = _restore_request_path(settings_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(time.time()), encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as exc:
+        _append_app_log(f"WARN: write restore request failed: path={settings_path} err={type(exc).__name__}: {exc}")
 
 
 def _format_project_time_session_name(project_root: str) -> str:
@@ -1142,6 +1190,11 @@ def _read_tail_text_from_path(path: Path, max_bytes: int) -> str:
             handle.seek(max(0, size - max_bytes))
             return handle.read(max_bytes).decode("utf-8", errors="replace")
     except Exception:
+        _append_app_log(
+            f"WARN: read tail text failed: path={path}",
+            key="read_tail_text_from_path_failed",
+            min_interval_seconds=60.0,
+        )
         return ""
 
 
@@ -1170,15 +1223,25 @@ def _parse_conversation_events_from_tail(path: Path) -> tuple[str, list[dict]]:
         if line.startswith("<!-- LONGRUNNER_EVENT ") or line.startswith("{"):
             event_lines.append(line)
     events: list[dict] = []
+    dropped = 0
     for line in event_lines[-CONVERSATION_RENDER_MAX_EVENTS:]:
         try:
             if line.startswith("<!-- LONGRUNNER_EVENT ") and line.endswith(" -->"):
                 line = line[len("<!-- LONGRUNNER_EVENT "):-len(" -->")]
             item = json.loads(line)
         except Exception:
+            dropped += 1
             continue
         if isinstance(item, dict):
             events.append(item)
+        else:
+            dropped += 1
+    if dropped:
+        _append_app_log(
+            f"WARN: parse conversation events dropped={dropped} kept={len(events)} path={path}",
+            key="parse_conversation_events_from_tail_dropped",
+            min_interval_seconds=60.0,
+        )
     return signature, events
 
 
@@ -1617,12 +1680,20 @@ class ProjectPanel:
                     widget.grid_remove()
                 else:
                     widget.grid()
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_app_log(
+                    f"WARN: simple mode grid toggle failed: {type(exc).__name__}: {exc}",
+                    key="simple_mode_grid",
+                    min_interval_seconds=30.0,
+                )
         try:
             self._update_scrollregion()
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(
+                f"WARN: apply simple mode scrollregion failed: {type(exc).__name__}: {exc}",
+                key="simple_mode_scrollregion",
+                min_interval_seconds=30.0,
+            )
 
     def _effort_label(self, effort: str) -> str:
         labels = EFFORT_LABELS[_normalize_effort(effort)]
@@ -1731,6 +1802,12 @@ class ProjectPanel:
                 self.app.root.after(0, apply)
             except Exception:
                 self._plan_progress_refresh_pending = False
+                self.app._append_app_log(
+                    "plan_progress apply scheduling failed",
+                    exc_info=True,
+                    throttle_key="plan_progress_apply_after",
+                    throttle_seconds=10.0,
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1781,6 +1858,12 @@ class ProjectPanel:
                 except Exception:
                     with self._mobile_snapshot_thread_lock:
                         self._mobile_snapshot_refresh_pending = False
+                    self._append_app_log(
+                        "mobile_snapshot apply scheduling failed",
+                        exc_info=True,
+                        throttle_key="mobile_snapshot_apply_after",
+                        throttle_seconds=10.0,
+                    )
                     return
                 # Coalesce bursty refresh requests from multiple UI events.
                 threading.Event().wait(0.15)
@@ -2121,14 +2204,22 @@ class ProjectPanel:
     def _update_scrollregion(self, _event=None) -> None:
         try:
             self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(
+                f"WARN: update scrollregion failed: {type(exc).__name__}: {exc}",
+                key="update_scrollregion",
+                min_interval_seconds=30.0,
+            )
 
     def _sync_canvas_width(self, event) -> None:
         try:
             self.canvas.itemconfigure(self._canvas_window, width=event.width)
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(
+                f"WARN: sync canvas width failed: {type(exc).__name__}: {exc}",
+                key="sync_canvas_width",
+                min_interval_seconds=30.0,
+            )
 
     def _bind_scrollable_page(self) -> None:
         self.canvas.bind("<Enter>", self._bind_mousewheel)
@@ -2300,8 +2391,8 @@ class ProjectPanel:
 
             try:
                 self.app.root.after(0, apply)
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_app_log(f"WARN: root.after(0, apply) failed: {type(exc).__name__}: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2399,8 +2490,8 @@ class ProjectPanel:
             path = original_path if original_path.exists() else plan_path
             if path.exists():
                 return _read_text_best_effort(path)
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(f"WARN: read plan viewer text failed: {type(exc).__name__}: {exc}")
         return self.plan_inline_text.get("1.0", "end-1c")
 
     def _save_plan_viewer_text(self, value: str) -> None:
@@ -2435,8 +2526,8 @@ class ProjectPanel:
             messagebox.showinfo(self._t("log_title"), self._t("export_done", path=str(export_path)))
             try:
                 subprocess.Popen(["notepad.exe", str(export_path)])
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_app_log(f"WARN: open exported file failed: {type(exc).__name__}: {exc}")
         except Exception as e:
             messagebox.showerror(self._t("error_title"), str(e))
 
@@ -2461,8 +2552,12 @@ class ProjectPanel:
                 for title, widget in self.conversation_tabs.items():
                     if str(self._conversation_tab_frame(widget)) == selected:
                         return self._conversation_widget_text_cache.get(title, "")
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(
+                f"WARN: current conversation text failed: {type(exc).__name__}: {exc}",
+                key="current_conversation_text",
+                min_interval_seconds=30.0,
+            )
         if self._conversation_widget_text_cache:
             return "\n\n".join(f"==== {title} ====\n{text}" for title, text in self._conversation_widget_text_cache.items())
         return self._conversation_file_text_cache
@@ -3011,8 +3106,12 @@ class ProjectPanel:
                     if self.state.running:
                         self._refresh_plan_progress()
                     self.request_conversation_refresh()
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_gui_log(
+                    self.state.log_path,
+                    f"WARN: conversation poll tick failed: {type(exc).__name__}: {exc}",
+                    include_traceback=True,
+                )
             # When window is minimized or in restore-light phase, aggressively back off polling.
             if not self.app.is_ready_for_polling() or self.app.is_restore_light_phase():
                 self.app.root.after(max(4000, CONVERSATION_POLL_MS), tick)
@@ -3040,8 +3139,8 @@ class ProjectPanel:
                 messagebox.showinfo(self._t("log_title"), self._t("plan_created", path=str(target)))
                 try:
                     subprocess.Popen(["notepad.exe", str(target)])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _append_app_log(f"WARN: notepad open plan failed: {type(exc).__name__}: {exc}")
                 return
 
             text = "- [ ] Write the first task clearly\n- [ ] Write the second task\n- [ ] Optional third task\n"
@@ -3052,8 +3151,8 @@ class ProjectPanel:
             messagebox.showinfo(self._t("log_title"), self._t("plan_created", path=str(target)))
             try:
                 subprocess.Popen(["notepad.exe", str(target)])
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_app_log(f"WARN: notepad open plan failed: {type(exc).__name__}: {exc}")
         except Exception as e:
             messagebox.showerror(self._t("error_title"), self._t("plan_create_failed", err=str(e)))
 
@@ -3523,8 +3622,8 @@ class LongRunnerApp:
 
             try:
                 self.root.after(0, apply)
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_app_log(f"WARN: after(0, mobile_apply) failed: {type(exc).__name__}: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3543,8 +3642,8 @@ class LongRunnerApp:
         self._tray_actions.put(action)
         try:
             self.root.after(0, self._poll_tray_actions)
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(f"WARN: after(0, poll_tray_actions) failed: {type(exc).__name__}: {exc}")
 
     def _poll_tray_actions(self) -> None:
         handled = 0
@@ -3585,6 +3684,12 @@ class LongRunnerApp:
                     self.root.after(0, apply)
                 except Exception:
                     self._restore_request_poll_pending = False
+                    self._append_app_log(
+                        "restore_request apply scheduling failed",
+                        exc_info=True,
+                        throttle_key="restore_request_apply_after",
+                        throttle_seconds=10.0,
+                    )
 
             threading.Thread(target=worker, daemon=True).start()
         self.root.after(3000, self._poll_restore_request)
@@ -3597,8 +3702,12 @@ class LongRunnerApp:
             with self._perf_lock:
                 metric = self._perf_metrics.setdefault(name, PerfMetric())
                 metric.add(elapsed_ms, budget_ms)
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(
+                f"WARN: perf record failed: {type(exc).__name__}: {exc}",
+                key="perf_record",
+                min_interval_seconds=30.0,
+            )
 
     def perf_snapshot(self) -> dict[str, dict[str, object]]:
         with self._perf_lock:
@@ -3617,8 +3726,8 @@ class LongRunnerApp:
                 if bak.exists():
                     data = json.loads(bak.read_text(encoding="utf-8-sig"))
                     return data if isinstance(data, dict) else {}
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_app_log(f"WARN: read settings backup failed: {type(exc).__name__}: {exc}")
             return {}
         return {}
 
@@ -3645,15 +3754,15 @@ class LongRunnerApp:
                 if self.settings_path.exists():
                     try:
                         bak.write_text(self.settings_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _append_app_log(f"WARN: write settings backup failed: {type(exc).__name__}: {exc}")
             finally:
                 tmp.replace(self.settings_path)
             self._settings_dirty = False
             self._settings_status_var.set(self._t("settings_saved"))
             self.root.after(2000, lambda: self._settings_status_var.set(""))
         except Exception:
-            pass
+            _append_app_log("WARN: save settings failed", key="save_settings", min_interval_seconds=30.0, include_traceback=True)
 
     def mark_settings_dirty(self) -> None:
         self._settings_dirty = True
@@ -3720,7 +3829,7 @@ class LongRunnerApp:
                 foreground=[("selected", UI_FG_TEXT), ("active", UI_FG_TEXT)],
             )
         except Exception:
-            pass
+            _append_app_log("WARN: ttk style map failed", key="style_map", min_interval_seconds=60.0)
 
     def _build_ui(self) -> None:
         pad = {"padx": 10, "pady": 6}
@@ -3852,7 +3961,7 @@ class LongRunnerApp:
                 return
             self.root.configure(background=UI_BG)
         except Exception:
-            pass
+            _append_app_log("WARN: force restore redraw failed", key="force_restore_redraw", min_interval_seconds=30.0)
 
     def _apply_language(self) -> None:
         self.root.title(f"{self._t('window_title')} v{APP_VERSION}")
@@ -3878,7 +3987,12 @@ class LongRunnerApp:
         try:
             self._refresh_global_process_controls()
         except Exception:
-            pass
+            _append_app_log(
+                "WARN: refresh global process controls failed",
+                key="refresh_global_process_controls",
+                min_interval_seconds=30.0,
+                include_traceback=True,
+            )
 
     def _on_language_changed(self) -> None:
         selected = self.language_combo.get().strip()
@@ -3902,7 +4016,7 @@ class LongRunnerApp:
                 else:
                     panel._lazy_dirty = True
             except Exception:
-                pass
+                _append_app_log("WARN: refresh panel failed", key="refresh_panel", min_interval_seconds=30.0)
         self._refresh_global_process_controls()
 
     def _refresh_selected_panel_light(self) -> None:
@@ -3910,7 +4024,7 @@ class LongRunnerApp:
             try:
                 self.root.after_cancel(self._selected_panel_refresh_after_id)
             except Exception:
-                pass
+                _append_app_log("WARN: after_cancel failed", key="after_cancel", min_interval_seconds=30.0)
             self._selected_panel_refresh_after_id = None
 
         def refresh() -> None:
@@ -3925,13 +4039,18 @@ class LongRunnerApp:
                         panel.refresh_visible_panel()
                         break
             except Exception:
-                pass
+                _append_app_log(
+                    "WARN: refresh selected panel failed",
+                    key="refresh_selected_panel",
+                    min_interval_seconds=30.0,
+                    include_traceback=True,
+                )
 
         try:
             for panel in self.panels:
                 panel._lazy_dirty = True
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(f"WARN: mark panels dirty failed: {type(exc).__name__}: {exc}")
         self._selected_panel_refresh_after_id = self.root.after(420, refresh)
 
     def _global_completion_power_action_label(self, action: str) -> str:
@@ -3984,8 +4103,8 @@ class LongRunnerApp:
         self.root.deiconify()
         try:
             self.root.state("normal")
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(f"WARN: root.state('normal') failed: {type(exc).__name__}: {exc}")
         self.root.after(180, self.root.lift)
 
     def exit_from_tray(self) -> None:
@@ -4165,7 +4284,7 @@ class LongRunnerApp:
                             auto_fixed.append((root_text, str(fixed)))
                             proj["project_root"] = str(fixed)
                 except Exception:
-                    pass
+                    _append_app_log("WARN: autofix project root failed", key="autofix_project_root", min_interval_seconds=30.0)
 
             if auto_fixed:
                 try:
@@ -4175,7 +4294,7 @@ class LongRunnerApp:
                     self._settings_status_var.set(msg)
                     self.root.after(8000, lambda: self._settings_status_var.set(""))
                 except Exception:
-                    pass
+                    _append_app_log("WARN: set settings status failed", key="settings_status", min_interval_seconds=30.0)
 
             self._bulk_loading_projects = True
             first = valid_projects[:1]
@@ -4194,7 +4313,7 @@ class LongRunnerApp:
             try:
                 self._settings_status_var.set(f"加载项目失败：{exc}")
             except Exception:
-                pass
+                _append_app_log("WARN: set load projects failed status failed", key="load_projects_status", min_interval_seconds=30.0)
             try:
                 self._bulk_loading_projects = False
                 self._add_project(initial=None, save=False)
@@ -4202,7 +4321,7 @@ class LongRunnerApp:
                 self._sync_tab_titles()
                 self._refresh_global_process_controls()
             except Exception:
-                pass
+                _append_app_log("WARN: recover from load projects failure failed", key="load_projects_recover", min_interval_seconds=30.0)
 
     def _load_projects_batch(self, projects: list[dict]) -> None:
         if not projects:
@@ -4381,8 +4500,8 @@ class LongRunnerApp:
                 if self.is_ready_for_polling() and (running or self.is_window_foreground()):
                     self._refresh_global_process_controls()
             except Exception:
-                # Never let UI break because status polling failed.
-                pass
+                # Never let UI break because status polling failed, but do not swallow silently.
+                self._append_app_log("process_status_poll failed", exc_info=True, throttle_key="process_status_poll", throttle_seconds=10.0)
             delay = PROCESS_STATUS_POLL_MS
             if not self.is_ready_for_polling() or self.is_restore_light_phase():
                 delay = max(delay, PROCESS_STATUS_POLL_MS * 2)
@@ -4423,6 +4542,12 @@ class LongRunnerApp:
                 self.root.after(0, apply)
             except Exception:
                 self._process_status_refresh_pending = False
+                self._append_app_log(
+                    "process_status apply scheduling failed",
+                    exc_info=True,
+                    throttle_key="process_status_apply_after",
+                    throttle_seconds=10.0,
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4514,13 +4639,13 @@ class LongRunnerApp:
         try:
             if self.mobile_server is not None:
                 self.mobile_server.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(f"WARN: mobile server stop failed: {type(exc).__name__}: {exc}")
         try:
             if self.tray_icon is not None:
                 self.tray_icon.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            _append_app_log(f"WARN: tray icon stop failed: {type(exc).__name__}: {exc}")
 
 
 def main() -> None:

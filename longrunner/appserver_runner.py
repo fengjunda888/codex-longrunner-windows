@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Optional
 
@@ -133,7 +134,8 @@ def _write_log(log_path: Path, msg: str) -> None:
         with fallback_path.open("a", encoding="utf-8") as handle:
             handle.write(line)
     except Exception:
-        pass
+        # Logging is best-effort; avoid crashing when disk is read-only or locked.
+        return
 
 
 def _conversation_path(log_path: Path) -> Path:
@@ -580,6 +582,7 @@ def _display_plan_path(path: Path | None, project_root: Path | None = None) -> s
         if project_root is not None:
             return str(path.resolve().relative_to(project_root.resolve()))
     except Exception:
+        # Best-effort path formatting; keep fallback below.
         pass
     return str(path)
 
@@ -1075,8 +1078,8 @@ class _AppServerConnection:
         try:
             if proc.stdin:
                 proc.stdin.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _write_log(self.log_path, f"WARN: stdin close failed: {type(exc).__name__}: {exc}")
         try:
             proc.terminate()
             proc.wait(timeout=3)
@@ -1085,7 +1088,7 @@ class _AppServerConnection:
                 proc.kill()
                 proc.wait(timeout=3)
             except Exception:
-                pass
+                _write_log(self.log_path, "WARN: proc.kill/proc.wait failed")
         if os.name == "nt":
             try:
                 subprocess.run(
@@ -1098,57 +1101,74 @@ class _AppServerConnection:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             except Exception:
-                pass
+                _write_log(self.log_path, "WARN: taskkill failed")
         _write_log(self.log_path, f"APPSERVER_CLOSED: pid={pid}")
         self.proc = None
 
     def _read_stdout(self) -> None:
-        assert self.proc is not None and self.proc.stdout is not None
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
+        try:
+            assert self.proc is not None and self.proc.stdout is not None
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    now = time.monotonic()
+                    if now - self._stdout_raw_last_log_at >= 30.0:
+                        suffix = (
+                            f" suppressed={self._stdout_raw_suppressed_count}"
+                            if self._stdout_raw_suppressed_count
+                            else ""
+                        )
+                        _write_log(self.log_path, f"APPSERVER_STDOUT_RAW_SAMPLE: {line}{suffix}")
+                        self._stdout_raw_suppressed_count = 0
+                        self._stdout_raw_last_log_at = now
+                    else:
+                        self._stdout_raw_suppressed_count += 1
+                    continue
+                self.queue.put(msg)
+            _write_log(self.log_path, "APPSERVER_STDOUT_EOF")
+        except BaseException as exc:
+            # If this background thread crashes silently, the main loop may hang waiting for messages.
+            # Always log full context so "stops" are diagnosable.
+            tb = traceback.format_exc()
+            _write_log(self.log_path, f"APPSERVER_STDOUT_THREAD_CRASH: {type(exc).__name__}: {exc}\n{tb}")
+            # Best-effort: unblock any waiters.
             try:
-                msg = json.loads(line)
+                self.queue.put({"type": "LONGRUNNER_INTERNAL", "event": "stdout_thread_crash"})
             except Exception:
-                now = time.monotonic()
-                if now - self._stdout_raw_last_log_at >= 30.0:
-                    suffix = (
-                        f" suppressed={self._stdout_raw_suppressed_count}"
-                        if self._stdout_raw_suppressed_count
-                        else ""
-                    )
-                    _write_log(self.log_path, f"APPSERVER_STDOUT_RAW_SAMPLE: {line}{suffix}")
-                    self._stdout_raw_suppressed_count = 0
-                    self._stdout_raw_last_log_at = now
-                else:
-                    self._stdout_raw_suppressed_count += 1
-                continue
-            self.queue.put(msg)
+                pass
 
     def _read_stderr(self) -> None:
-        assert self.proc is not None and self.proc.stderr is not None
-        for line in self.proc.stderr:
-            line = line.rstrip("\r\n")
-            if line:
-                self.stderr_tail.append(line)
-                self.stderr_tail = self.stderr_tail[-20:]
-                lowered = line.lower()
-                important = any(term in lowered for term in ("error", "fatal", "panic", "failed", "permission denied", "traceback"))
-                now = time.monotonic()
-                if important:
-                    if self._stderr_suppressed_count:
-                        _write_log(self.log_path, f"APPSERVER_STDERR_SUPPRESSED: count={self._stderr_suppressed_count}")
+        try:
+            assert self.proc is not None and self.proc.stderr is not None
+            for line in self.proc.stderr:
+                line = line.rstrip("\r\n")
+                if line:
+                    self.stderr_tail.append(line)
+                    self.stderr_tail = self.stderr_tail[-20:]
+                    lowered = line.lower()
+                    important = any(term in lowered for term in ("error", "fatal", "panic", "failed", "permission denied", "traceback"))
+                    now = time.monotonic()
+                    if important:
+                        if self._stderr_suppressed_count:
+                            _write_log(self.log_path, f"APPSERVER_STDERR_SUPPRESSED: count={self._stderr_suppressed_count}")
+                            self._stderr_suppressed_count = 0
+                        _write_log(self.log_path, f"APPSERVER_STDERR: {line}")
+                        self._stderr_last_log_at = now
+                    elif now - self._stderr_last_log_at >= 30.0:
+                        suffix = f" suppressed={self._stderr_suppressed_count}" if self._stderr_suppressed_count else ""
+                        _write_log(self.log_path, f"APPSERVER_STDERR_SAMPLE: {line}{suffix}")
                         self._stderr_suppressed_count = 0
-                    _write_log(self.log_path, f"APPSERVER_STDERR: {line}")
-                    self._stderr_last_log_at = now
-                elif now - self._stderr_last_log_at >= 30.0:
-                    suffix = f" suppressed={self._stderr_suppressed_count}" if self._stderr_suppressed_count else ""
-                    _write_log(self.log_path, f"APPSERVER_STDERR_SAMPLE: {line}{suffix}")
-                    self._stderr_suppressed_count = 0
-                    self._stderr_last_log_at = now
-                else:
-                    self._stderr_suppressed_count += 1
+                        self._stderr_last_log_at = now
+                    else:
+                        self._stderr_suppressed_count += 1
+            _write_log(self.log_path, "APPSERVER_STDERR_EOF")
+        except BaseException as exc:
+            tb = traceback.format_exc()
+            _write_log(self.log_path, f"APPSERVER_STDERR_THREAD_CRASH: {type(exc).__name__}: {exc}\n{tb}")
 
     def _send(self, payload: dict) -> None:
         if self.proc is None or self.proc.stdin is None:
@@ -1591,33 +1611,56 @@ def run_loop(
     outside_scope_conflict: str = "pause",
     conversation_path: Path | None = None,
     original_plan_path: Path | None = None,
+    **unexpected_kwargs: object,
 ) -> int:
+    if unexpected_kwargs:
+        keys = ", ".join(sorted(map(str, unexpected_kwargs.keys())))
+        _write_log(log_path, f"FATAL: run_loop() received unexpected kwargs: {keys}")
+        _write_conversation_event(
+            log_path,
+            "status",
+            f"启动失败：run_loop() 收到不支持的参数：{keys}。这通常是 GUI/runner 版本不匹配，请更新 EXE 或重新打包。",
+            marker="NEEDS_USER",
+        )
+        return 2
     override_token = None
     if conversation_path is not None:
         override_token = _CONVERSATION_PATH_OVERRIDE.set(conversation_path)
     try:
-        return _run_loop_impl(
-            project_root=project_root,
-            plan_path=plan_path,
-            threshold_pct=threshold_pct,
-            poll_seconds=poll_seconds,
-            log_path=log_path,
-            stop_event=stop_event,
-            pause_event=pause_event,
-            session_base_name=session_base_name,
-            session_start_number=session_start_number,
-            session_name_mode=session_name_mode,
-            preflight_summary=preflight_summary,
-            run_mode=run_mode,
-            model=model,
-            effort=effort,
-            fast_mode=fast_mode,
-            confirm_policy=confirm_policy,
-            project_scope=project_scope,
-            network_access=network_access,
-            outside_scope_conflict=outside_scope_conflict,
-            original_plan_path=original_plan_path,
-        )
+        try:
+            return _run_loop_impl(
+                project_root=project_root,
+                plan_path=plan_path,
+                threshold_pct=threshold_pct,
+                poll_seconds=poll_seconds,
+                log_path=log_path,
+                stop_event=stop_event,
+                pause_event=pause_event,
+                session_base_name=session_base_name,
+                session_start_number=session_start_number,
+                session_name_mode=session_name_mode,
+                preflight_summary=preflight_summary,
+                run_mode=run_mode,
+                model=model,
+                effort=effort,
+                fast_mode=fast_mode,
+                confirm_policy=confirm_policy,
+                project_scope=project_scope,
+                network_access=network_access,
+                outside_scope_conflict=outside_scope_conflict,
+                original_plan_path=original_plan_path,
+            )
+        except BaseException as exc:
+            category = _runner_error_category(exc)
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+            _write_log(log_path, f"FATAL: unhandled exception in run_loop: {type(exc).__name__}: {exc}\n{tb}")
+            _write_conversation_event(
+                log_path,
+                "status",
+                f"运行异常（{category}）：{type(exc).__name__}: {exc}",
+                marker="NEEDS_USER",
+            )
+            return 3
     finally:
         if override_token is not None:
             _CONVERSATION_PATH_OVERRIDE.reset(override_token)
