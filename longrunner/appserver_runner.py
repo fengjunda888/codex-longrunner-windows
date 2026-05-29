@@ -1083,12 +1083,15 @@ class _AppServerConnection:
         try:
             proc.terminate()
             proc.wait(timeout=3)
-        except Exception:
+        except Exception as exc:
             try:
                 proc.kill()
                 proc.wait(timeout=3)
-            except Exception:
-                _write_log(self.log_path, "WARN: proc.kill/proc.wait failed")
+            except Exception as exc2:
+                _write_log(
+                    self.log_path,
+                    f"WARN: proc.terminate/kill/wait failed: {type(exc).__name__}: {exc} | {type(exc2).__name__}: {exc2}",
+                )
         if os.name == "nt":
             try:
                 subprocess.run(
@@ -1100,8 +1103,8 @@ class _AppServerConnection:
                     timeout=5,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
-            except Exception:
-                _write_log(self.log_path, "WARN: taskkill failed")
+            except Exception as exc:
+                _write_log(self.log_path, f"WARN: taskkill failed: {type(exc).__name__}: {exc}")
         _write_log(self.log_path, f"APPSERVER_CLOSED: pid={pid}")
         self.proc = None
 

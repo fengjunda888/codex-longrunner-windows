@@ -1254,15 +1254,25 @@ def _parse_conversation_event_lines(raw: str) -> list[dict]:
         if line.startswith("<!-- LONGRUNNER_EVENT ") or line.startswith("{"):
             event_lines.append(line)
     events: list[dict] = []
+    dropped = 0
     for line in event_lines:
         try:
             if line.startswith("<!-- LONGRUNNER_EVENT ") and line.endswith(" -->"):
                 line = line[len("<!-- LONGRUNNER_EVENT "):-len(" -->")]
             item = json.loads(line)
         except Exception:
+            dropped += 1
             continue
         if isinstance(item, dict):
             events.append(item)
+        else:
+            dropped += 1
+    if dropped:
+        _append_app_log(
+            f"WARN: parse conversation event lines dropped={dropped} kept={len(events)}",
+            key="parse_conversation_event_lines_dropped",
+            min_interval_seconds=60.0,
+        )
     return events
 
 
@@ -1274,6 +1284,11 @@ def _read_conversation_events_incremental(path: Path, state: dict[str, object]) 
         stat = path.stat()
         size = int(stat.st_size)
     except Exception:
+        _append_app_log(
+            f"WARN: conversation stat failed: path={path}",
+            key="conversation_incremental_stat_failed",
+            min_interval_seconds=60.0,
+        )
         return signature, [], {"path": str(path), "offset": 0, "events": [], "partial": ""}
 
     previous_path = str(state.get("path") or "")
@@ -1292,6 +1307,11 @@ def _read_conversation_events_incremental(path: Path, state: dict[str, object]) 
             handle.seek(read_from)
             raw_bytes = handle.read(max_bytes)
     except Exception:
+        _append_app_log(
+            f"WARN: conversation incremental read failed: path={path} offset={read_from} maxBytes={max_bytes}",
+            key="conversation_incremental_read_failed",
+            min_interval_seconds=60.0,
+        )
         return signature, previous_events[-CONVERSATION_RENDER_MAX_EVENTS:], dict(state)
 
     raw = raw_bytes.decode("utf-8", errors="replace")
@@ -1304,6 +1324,12 @@ def _read_conversation_events_incremental(path: Path, state: dict[str, object]) 
         parse_text = combined
         partial = ""
     new_events = _parse_conversation_event_lines(parse_text)
+    if not new_events and parse_text.strip():
+        _append_app_log(
+            f"WARN: conversation incremental parsed 0 events from non-empty text: path={path} bytes={len(raw_bytes)}",
+            key="conversation_incremental_zero_events",
+            min_interval_seconds=60.0,
+        )
     events = (previous_events + new_events)[-CONVERSATION_RENDER_MAX_EVENTS:]
     next_state = {"path": str(path), "offset": size, "events": events, "partial": partial[-4096:]}
     return signature, events, next_state

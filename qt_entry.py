@@ -112,6 +112,14 @@ def _qt_warn_throttled(key: str, message: str, *, interval_seconds: float = 30.0
         return
 
 
+def _qt_warn_exc_throttled(key: str, label: str, exc: BaseException, *, interval_seconds: float = 30.0) -> None:
+    _qt_warn_throttled(
+        key,
+        f"WARN: {label}: {type(exc).__name__}: {exc}",
+        interval_seconds=interval_seconds,
+    )
+
+
 def _qt_log_exc(label: str, exc: BaseException) -> None:
     try:
         detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
@@ -167,7 +175,7 @@ def _latest_conversation_file(conversation_dir: Path) -> Path | None:
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return files[0]
     except Exception as exc:
-        _qt_log(f"LATEST_CONVERSATION_FILE_FAILED: dir={conversation_dir} err={type(exc).__name__}: {exc}")
+        _qt_log_exc(f"LATEST_CONVERSATION_FILE_FAILED: dir={conversation_dir}", exc)
         return None
 
 
@@ -294,7 +302,7 @@ class SettingsStore:
             tmp.write_text(payload, encoding="utf-8")
             tmp.replace(self.path)
         except Exception as exc:
-            _qt_log(f"SETTINGS_SAVE_FAILED: path={self.path} err={type(exc).__name__}: {exc}")
+            _qt_log_exc(f"SETTINGS_SAVE_FAILED: path={self.path}", exc)
 
     @property
     def projects(self) -> list[dict]:
@@ -324,8 +332,8 @@ def apply_ui_prefs(*, store: SettingsStore, window: FluentWindow) -> None:
     mica_enabled = bool(store.data.get("ui_mica_enabled", True))
     try:
         window.setMicaEffectEnabled(mica_enabled)
-    except Exception:
-        _qt_log("UI_PREFS_MICA_FAILED")
+    except Exception as exc:
+        _qt_warn_exc_throttled("ui_prefs_mica_failed", "UI_PREFS_MICA_FAILED", exc, interval_seconds=60.0)
 
     accent = str(store.data.get("ui_accent_color") or "").strip()
     if accent:
@@ -354,8 +362,8 @@ def app_version() -> str:
         p = resource_path("VERSION")
         if p.exists():
             return p.read_text(encoding="utf-8").strip()
-    except Exception:
-        _qt_log("APP_VERSION_READ_FAILED")
+    except Exception as exc:
+        _qt_log_exc("APP_VERSION_READ_FAILED", exc)
     return ""
 
 
@@ -392,13 +400,13 @@ def refresh_tuned_widgets() -> None:
             continue
         try:
             w.setStyleSheet(qss if dark else "")
-        except Exception:
-            _qt_log("TUNED_WIDGET_STYLE_FAILED")
+        except Exception as exc:
+            _qt_warn_exc_throttled("tuned_widget_style_failed", "TUNED_WIDGET_STYLE_FAILED", exc, interval_seconds=60.0)
         if not dark:
             try:
                 w.setGraphicsEffect(None)
-            except Exception:
-                _qt_log("TUNED_WIDGET_EFFECT_CLEAR_FAILED")
+            except Exception as exc:
+                _qt_warn_exc_throttled("tuned_widget_effect_clear_failed", "TUNED_WIDGET_EFFECT_CLEAR_FAILED", exc, interval_seconds=60.0)
         alive.append(ref)
     _TUNED_WIDGETS[:] = alive
 
@@ -406,8 +414,8 @@ def refresh_tuned_widgets() -> None:
 def tune_card(card: QWidget) -> None:
     try:
         _TUNED_WIDGETS.append(weakref.ref(card))
-    except Exception:
-        _qt_log("TUNE_CARD_TRACK_FAILED")
+    except Exception as exc:
+        _qt_warn_exc_throttled("tune_card_track_failed", "TUNE_CARD_TRACK_FAILED", exc, interval_seconds=60.0)
     refresh_tuned_widgets()
 
 
@@ -1089,8 +1097,8 @@ class ProjectsPage(QWidget):
         try:
             # Hide the built-in "+" add-tab button; users manage conversations via auto-rotation.
             self.conv_tab.setAddButtonVisible(False)
-        except Exception:
-            _qt_log("TABBAR_SET_ADD_BUTTON_VISIBLE_FAILED")
+        except Exception as exc:
+            _qt_warn_exc_throttled("tabbar_add_button_visible_failed", "TABBAR_SET_ADD_BUTTON_VISIBLE_FAILED", exc, interval_seconds=60.0)
         # TabBar API varies across qfluentwidgets versions; avoid calling non-portable methods.
         tab_row = QHBoxLayout()
         tab_row.setContentsMargins(0, 0, 0, 0)
@@ -1139,8 +1147,8 @@ class ProjectsPage(QWidget):
                 store.data["ui_splitter_projects_h_sizes"] = list(map(int, self._splitter.sizes()))
                 store.data["ui_splitter_project_details_v_sizes"] = list(map(int, self._detail_splitter.sizes()))
                 store.save()
-            except Exception:
-                _qt_log("SPLITTER_SIZES_SAVE_FAILED")
+            except Exception as exc:
+                _qt_warn_exc_throttled("splitter_sizes_save_failed", "SPLITTER_SIZES_SAVE_FAILED", exc, interval_seconds=60.0)
 
         self._splitter.splitterMoved.connect(lambda _p, _i: _persist_splitter_sizes())
         self._detail_splitter.splitterMoved.connect(lambda _p, _i: _persist_splitter_sizes())
@@ -1242,8 +1250,8 @@ class ProjectsPage(QWidget):
                     plan_path = _resolve_plan_path(Path(root_text).resolve(strict=False), str(project.get("plan_file") or self.plan_file.text() or "plan.md"))
                     if plan_path.exists():
                         plan_text = _read_text_best_effort(plan_path)
-            except Exception:
-                _qt_log("PLAN_META_READ_FAILED")
+            except Exception as exc:
+                _qt_warn_exc_throttled("plan_meta_read_failed", "PLAN_META_READ_FAILED", exc, interval_seconds=60.0)
         progress = _plan_progress_text(plan_text)
         eta = _estimate_minutes_range(plan_text, self.effort.currentText(), self.model.currentText())
         self.plan_progress_label.setText(f"Plan progress: {progress}")
@@ -1268,8 +1276,8 @@ class ProjectsPage(QWidget):
                             + _format_reason_counts(b)
                         )
                         return
-        except Exception:
-            _qt_log("REASON_SUMMARY_READ_FAILED")
+        except Exception as exc:
+            _qt_warn_exc_throttled("reason_summary_read_failed", "REASON_SUMMARY_READ_FAILED", exc, interval_seconds=60.0)
         self.reason_summary_label.setText("Deferred/Blocked reasons: -")
 
     def add_project(self) -> None:
@@ -1350,8 +1358,8 @@ class ProjectsPage(QWidget):
                     root = Path(project_root).resolve()
                     self.plan_file.setText(str(plan.relative_to(root)))
                     return
-                except Exception:
-                    _qt_log("PLAN_RELATIVE_TO_ROOT_FAILED")
+                except Exception as exc:
+                    _qt_warn_exc_throttled("plan_relative_to_root_failed", "PLAN_RELATIVE_TO_ROOT_FAILED", exc, interval_seconds=60.0)
             self.plan_file.setText(path)
 
     def create_plan_template(self) -> None:
@@ -1578,7 +1586,7 @@ class ProjectsPage(QWidget):
             else:
                 InfoBar.error("Failed", f"Could not recycle: {p}", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=3000)
         except Exception as exc:
-            _qt_log(f"RECYCLE_SELECTED_CONVERSATION_FAILED: {type(exc).__name__}: {exc}")
+            _qt_log_exc("RECYCLE_SELECTED_CONVERSATION_FAILED", exc)
 
     def export_conversation(self, suffix: str) -> None:
         src = self._conversation_path_for_current()
@@ -1709,8 +1717,8 @@ class ProjectsPage(QWidget):
                         if str(self.conv_tab.tabData(i) or "") == current_selected:
                             self.conv_tab.setCurrentIndex(i)
                             break
-        except Exception:
-            _qt_log("CONVERSATION_TAB_SYNC_FAILED")
+        except Exception as exc:
+            _qt_warn_exc_throttled("conversation_tab_sync_failed", "CONVERSATION_TAB_SYNC_FAILED", exc, interval_seconds=60.0)
 
         conversation_path = None
         try:
@@ -1843,16 +1851,16 @@ class ProjectsPage(QWidget):
                     blocker2 = self._sleep_blockers.pop(index, None)
                     if blocker2 is not None:
                         blocker2.stop()
-                except Exception:
-                    _qt_log("SLEEP_BLOCKER_STOP_FAILED")
+                except Exception as exc:
+                    _qt_log_exc("SLEEP_BLOCKER_STOP_FAILED", exc)
                 state.running = False
                 state.stopping = False
                 state.paused = False
                 state.return_code = rc
                 try:
                     self.runner_finished.emit(index, int(rc))
-                except Exception:
-                    _qt_log("RUNNER_FINISHED_SIGNAL_FAILED")
+                except Exception as exc:
+                    _qt_log_exc("RUNNER_FINISHED_SIGNAL_FAILED", exc)
                 # Ensure the runner thread never silently dies without leaving a final breadcrumb.
                 try:
                     _qt_log(f"RUNNER_THREAD_EXIT: index={index} rc={rc}")
@@ -2314,8 +2322,8 @@ class HelpPage(QWidget):
         try:
             QApplication.clipboard().setText(text)
             InfoBar.success("Copied", "Help text copied.", parent=self, position=InfoBarPosition.TOP_RIGHT, duration=1600)
-        except Exception:
-            _qt_log("HELP_COPY_TEXT_FAILED")
+        except Exception as exc:
+            _qt_log_exc("HELP_COPY_TEXT_FAILED", exc)
 
 
 class ReviewQueueWindow(QWidget):
@@ -2578,8 +2586,8 @@ class EditorWindow(QWidget):
     def open_folder(self) -> None:
         try:
             _open_path(self.path.parent)
-        except Exception:
-            _qt_log("EDITOR_OPEN_FOLDER_FAILED")
+        except Exception as exc:
+            _qt_log_exc("EDITOR_OPEN_FOLDER_FAILED", exc)
 
     @classmethod
     def open_for_file(cls, title: str, path: Path) -> None:
@@ -2593,8 +2601,8 @@ def main() -> int:
     # Keep running when the window is hidden to tray.
     try:
         app.setQuitOnLastWindowClosed(False)
-    except Exception:
-        _qt_log("APP_SET_QUIT_ON_LAST_WINDOW_CLOSED_FAILED")
+    except Exception as exc:
+        _qt_log_exc("APP_SET_QUIT_ON_LAST_WINDOW_CLOSED_FAILED", exc)
 
     store = SettingsStore()
     store.load()
@@ -2605,8 +2613,8 @@ def main() -> int:
         font_name = "Segoe UI Variable" if "Segoe UI Variable" in families else ("Segoe UI" if "Segoe UI" in families else "")
         if font_name:
             app.setFont(QFont(font_name, 10))
-    except Exception:
-        _qt_log("APP_FONT_SETUP_FAILED")
+    except Exception as exc:
+        _qt_log_exc("APP_FONT_SETUP_FAILED", exc)
 
     # Use FluentWindow. We have disabled theme switching for stability; MSFluentWindow
     # can be non-draggable on some setups due to titlebar layout/hit-test quirks.
@@ -2616,15 +2624,15 @@ def main() -> int:
     window.resize(1280, 860)
     try:
         window.setResizeEnabled(True)
-    except Exception:
-        _qt_log("WINDOW_SET_RESIZE_ENABLED_FAILED")
+    except Exception as exc:
+        _qt_log_exc("WINDOW_SET_RESIZE_ENABLED_FAILED", exc)
     apply_ui_prefs(store=store, window=window)
     icon = app_icon()
     if not icon.isNull():
         try:
             window.setWindowIcon(icon)
-        except Exception:
-            _qt_log("WINDOW_SET_ICON_FAILED")
+        except Exception as exc:
+            _qt_log_exc("WINDOW_SET_ICON_FAILED", exc)
 
     projects_page = ProjectsPage(store)
     recycle_page = RecyclePage(store, projects_page)
@@ -2674,8 +2682,8 @@ class QtAppController:
                     position=InfoBarPosition.TOP_RIGHT,
                     duration=6000,
                 )
-            except Exception:
-                _qt_log("TRAY_UNAVAILABLE_INFOBAR_FAILED")
+            except Exception as exc:
+                _qt_log_exc("TRAY_UNAVAILABLE_INFOBAR_FAILED", exc)
             return
         icon = app_icon()
         if icon.isNull():
@@ -2683,8 +2691,8 @@ class QtAppController:
         if icon.isNull():
             try:
                 icon = self.app.style().standardIcon(self.app.style().SP_ComputerIcon)
-            except Exception:
-                _qt_log("TRAY_DEFAULT_ICON_FALLBACK_FAILED")
+            except Exception as exc:
+                _qt_log_exc("TRAY_DEFAULT_ICON_FALLBACK_FAILED", exc)
         tray = QSystemTrayIcon(icon, self.window)
         tray.setToolTip("Codex LongRunner")
 
@@ -2707,8 +2715,8 @@ class QtAppController:
         if bool(self.store.data.get("tray_toast_startup", False)):
             try:
                 tray.showMessage("Codex LongRunner", "Tray icon ready.", QSystemTrayIcon.MessageIcon.Information, 1500)
-            except Exception:
-                _qt_log("TRAY_TOAST_STARTUP_FAILED")
+            except Exception as exc:
+                _qt_log_exc("TRAY_TOAST_STARTUP_FAILED", exc)
 
         # Replace close behavior: hide instead of exit.
         original_close_event = self.window.closeEvent
@@ -2717,7 +2725,8 @@ class QtAppController:
             try:
                 self.hide_to_tray()
                 event.ignore()
-            except Exception:
+            except Exception as exc:
+                _qt_log_exc("CLOSE_EVENT_FAILED", exc)
                 original_close_event(event)  # type: ignore[misc]
 
         self.window.closeEvent = close_event  # type: ignore[assignment]
@@ -2739,20 +2748,20 @@ class QtAppController:
         try:
             pos = QCursor.pos()
             self.window.move(pos.x() - 80, pos.y() - 40)
-        except Exception:
-            _qt_log("RESTORE_WINDOW_MOVE_FAILED")
+        except Exception as exc:
+            _qt_log_exc("RESTORE_WINDOW_MOVE_FAILED", exc)
 
     def exit_app(self) -> None:
         try:
             if self.mobile_server is not None:
                 self.mobile_server.stop()
-        except Exception:
-            _qt_log("MOBILE_SERVER_STOP_FAILED")
+        except Exception as exc:
+            _qt_log_exc("MOBILE_SERVER_STOP_FAILED", exc)
         if self.tray is not None:
             try:
                 self.tray.hide()
-            except Exception:
-                _qt_log("TRAY_HIDE_FAILED")
+            except Exception as exc:
+                _qt_log_exc("TRAY_HIDE_FAILED", exc)
         self.app.quit()
 
     def _on_runner_finished(self, index: int, rc: int) -> None:
@@ -2778,8 +2787,8 @@ class QtAppController:
             return
         try:
             self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 2600)
-        except Exception:
-            _qt_log("TRAY_NOTIFY_FAILED")
+        except Exception as exc:
+            _qt_log_exc("TRAY_NOTIFY_FAILED", exc)
 
     # ---- mobile ----
     def start_mobile_server(self) -> None:
