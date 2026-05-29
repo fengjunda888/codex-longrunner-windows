@@ -83,6 +83,12 @@ Recommended preflight (offline; no network required):
 powershell -ExecutionPolicy Bypass -File .\scripts\smoke-offline.ps1 -ProjectRoot .
 ```
 
+Optional runtime preflight (verifies Qt deps like `numpy/scipy` used by qfluentwidgets utilities):
+
+```powershell
+.\dist\CodexLongRunner.exe --selftest
+```
+
 ### Build Qt (Default)
 
 ```powershell
@@ -196,6 +202,8 @@ When reporting problems, attach:
 - a screenshot
 - the run log (project `run.log`)
 - the Qt UI log (`%APPDATA%\\CodexLongRunner\\qt.log`)
+- the Tk entry log (`%APPDATA%\\CodexLongRunner\\gui_entry.log`) if applicable
+- the Tk UI log (`%APPDATA%\\CodexLongRunner\\tk.log`) if applicable
 - the conversation record if relevant
 
 Contact:

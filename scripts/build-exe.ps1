@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory = $false)][ValidateSet("qt", "tk")][string]$UI = "qt",
   [Parameter(Mandatory = $false)][switch]$SkipInterfaceValidation,
   [Parameter(Mandatory = $false)][switch]$SkipSelfTest,
+  [Parameter(Mandatory = $false)][switch]$SkipExeSelfTest,
   [Parameter(Mandatory = $false)][switch]$AllowPipInstall,
   [Parameter(Mandatory = $false)][string]$ExeNameSuffix = ""
 )
@@ -15,12 +16,14 @@ $venvDir = Join-Path $toolDir ".venv"
 $venv312Dir = Join-Path $toolDir ".venv312"
 $distDir = Join-Path $toolDir "dist"
 $qtDistDir = Join-Path $toolDir "dist_qt"
+$qtDistStagingDir = Join-Path $toolDir "build\\dist_qt-staging"
 $qtWorkDir = Join-Path $toolDir "build\\CodexLongRunner-qt-work"
 $guiEntry = Join-Path $toolDir "gui_entry.py"
 $qtSpec = Join-Path $toolDir "CodexLongRunner-qt.spec"
 $iconPath = Join-Path $toolDir "installer\\assets\\CodexLongRunner.ico"
 $versionPath = Join-Path $toolDir "VERSION"
 $metadataPath = Join-Path $toolDir "APP_METADATA.json"
+$qtReqPath = Join-Path $toolDir "requirements-qt.txt"
 $versionFilePath = Join-Path $toolDir "build\\version_info.txt"
 $interfaceValidator = Join-Path $toolDir "scripts\\validate-runner-interfaces.ps1"
 $selfTestScript = Join-Path $toolDir "scripts\\selftest_offline.py"
@@ -63,6 +66,80 @@ function Invoke-Checked {
   if ($LASTEXITCODE -ne 0) {
     throw "Command failed with exit code ${LASTEXITCODE}: $FilePath $($Arguments -join ' ')"
   }
+}
+
+function Warn-IfRunningLongRunner {
+  param(
+    [Parameter(Mandatory = $true)][string]$RootDir
+  )
+
+  $hits = @()
+  $old = $ErrorActionPreference
+  $ErrorActionPreference = "SilentlyContinue"
+  try {
+    $csv = & tasklist /FO CSV
+    if ($LASTEXITCODE -ne 0 -or -not $csv) { return }
+    $rows = $csv | ConvertFrom-Csv
+    foreach ($r in $rows) {
+      $name = [string]$r.'Image Name'
+      if (-not $name) { continue }
+      if ($name -like "CodexLongRunner*.exe") {
+        $hits += $r
+      }
+    }
+  } finally {
+    $ErrorActionPreference = $old
+  }
+
+  if ($hits.Count -gt 0) {
+    Write-Host "WARN: Detected running CodexLongRunner process(es). Overwriting dist\\CodexLongRunner.exe may fail:" -ForegroundColor Yellow
+    foreach ($h in $hits) {
+      Write-Host ("  - " + $h.'Image Name' + "  PID=" + $h.PID) -ForegroundColor Yellow
+    }
+    Write-Host "WARN: Close the running app(s) and re-run build to update the main EXE under dist\\." -ForegroundColor Yellow
+  }
+}
+
+Warn-IfRunningLongRunner -RootDir $toolDir
+
+function Read-FrozenRequirements {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path
+  )
+
+  $map = @{}
+  $lines = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+  foreach ($line in ($lines -split "`r?`n")) {
+    $t = $line.Trim()
+    if (-not $t) { continue }
+    if ($t.StartsWith("#")) { continue }
+    if ($t -notmatch "^[^=]+==[^=]+$") { continue }
+    $parts = $t.Split("==", 2)
+    $name = $parts[0].Trim()
+    $ver = $parts[1].Trim()
+    if ($name) { $map[$name] = $ver }
+  }
+  return $map
+}
+
+function Read-PipFreeze {
+  param(
+    [Parameter(Mandatory = $true)][string]$PipExe
+  )
+
+  $out = & $PipExe "freeze"
+  if ($LASTEXITCODE -ne 0) { throw "pip freeze failed: $PipExe" }
+  $map = @{}
+  foreach ($line in ($out -split "`r?`n")) {
+    $t = $line.Trim()
+    if (-not $t) { continue }
+    if ($t -notmatch "^[^=]+==[^=]+$") { continue }
+    $parts = $t.Split("==", 2)
+    $name = $parts[0].Trim()
+    $ver = $parts[1].Trim()
+    if ($name) { $map[$name] = $ver }
+  }
+  return $map
 }
 
 $version = (Get-Content -LiteralPath $versionPath -Raw -Encoding UTF8).Trim()
@@ -145,6 +222,33 @@ if ($UI -eq "qt") {
       }
     }
   }
+
+  # Best-effort dependency drift check so builds stay reproducible.
+  if (Test-Path -LiteralPath $qtReqPath) {
+    try {
+      $want = Read-FrozenRequirements -Path $qtReqPath
+      $have = Read-PipFreeze -PipExe $pip
+      $mismatches = New-Object System.Collections.Generic.List[string]
+      foreach ($k in $want.Keys) {
+        if (-not $have.ContainsKey($k)) {
+          $mismatches.Add("missing: $k==$($want[$k])")
+          continue
+        }
+        if ($have[$k] -ne $want[$k]) {
+          $mismatches.Add("version: $k have=$($have[$k]) want=$($want[$k])")
+        }
+      }
+      if ($mismatches.Count -gt 0) {
+        Write-Host "WARN: .venv312 dependency drift detected vs requirements-qt.txt (build may be non-reproducible):" -ForegroundColor Yellow
+        foreach ($m in $mismatches) { Write-Host ("  - " + $m) -ForegroundColor Yellow }
+        Write-Host "WARN: Expected freeze file: $qtReqPath" -ForegroundColor Yellow
+      }
+    } catch {
+      Write-Host "WARN: Failed to validate .venv312 requirements drift: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  } else {
+    Write-Host "WARN: Missing requirements freeze file (skipping drift check): $qtReqPath" -ForegroundColor Yellow
+  }
 } else {
   $py = Join-Path $venvDir "Scripts\\python.exe"
   $pip = Join-Path $venvDir "Scripts\\pip.exe"
@@ -197,7 +301,10 @@ Write-Host "Building exe to: $distDir"
 Push-Location -LiteralPath $toolDir
 try {
   if ($UI -eq "qt") {
-    Invoke-Checked $py "-m" "PyInstaller" "-y" $qtSpec "--distpath" $qtDistDir "--workpath" $qtWorkDir
+    # Build into a dedicated staging dist directory to avoid failures when an
+    # existing dist_qt\CodexLongRunner.exe is locked by a running instance or AV.
+    New-Item -ItemType Directory -Force -Path $qtDistStagingDir | Out-Null
+    Invoke-Checked $py "-m" "PyInstaller" "-y" $qtSpec "--distpath" $qtDistStagingDir "--workpath" $qtWorkDir
   } else {
     Invoke-Checked $py "-m" "PyInstaller" "--noconsole" "--onefile" "--name" $exeNameFinal "--icon" $iconPath "--version-file" $versionFilePath "--paths" $toolDir "--collect-submodules" "longrunner" $guiEntry
   }
@@ -207,7 +314,7 @@ try {
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 if ($UI -eq "qt") {
-  $builtExePath = Join-Path $qtDistDir ($exeNameFinal + ".exe")
+  $builtExePath = Join-Path $qtDistStagingDir ($exeNameFinal + ".exe")
 } else {
   $builtExePath = Join-Path $distDir ($exeNameFinal + ".exe")
 }
@@ -217,6 +324,14 @@ if (-not (Test-Path -LiteralPath $builtExePath)) {
 
 $mainExePath = Join-Path $distDir ($exeNameFinal + ".exe")
 if ($UI -eq "qt") {
+  New-Item -ItemType Directory -Force -Path $qtDistDir | Out-Null
+  $qtStagingExePath = Join-Path $qtDistDir ($exeNameFinal + ".exe")
+  try {
+    Copy-Item -LiteralPath $builtExePath -Destination $qtStagingExePath -Force
+  } catch {
+    Write-Host "WARN: Failed to overwrite Qt staging EXE (likely in use): $qtStagingExePath" -ForegroundColor Yellow
+    Write-Host "WARN: Close the running app and re-run to update the Qt staging EXE." -ForegroundColor Yellow
+  }
   try {
     Copy-Item -LiteralPath $builtExePath -Destination $mainExePath -Force
   } catch {
@@ -235,10 +350,23 @@ if (Test-Path -LiteralPath $versionedExePath) {
 }
 Copy-Item -LiteralPath $builtExePath -Destination $versionedExePath
 
+if ($UI -eq "qt" -and -not $SkipExeSelfTest.IsPresent) {
+  Write-Host "Running EXE selftest on versioned output..."
+  try {
+    $p = Start-Process -FilePath $versionedExePath -ArgumentList "--selftest" -PassThru -Wait
+    if ($p.ExitCode -ne 0) {
+      throw "EXE selftest failed (exit code $($p.ExitCode)): $versionedExePath"
+    }
+  } catch {
+    throw "EXE selftest failed: $($_.Exception.Message)"
+  }
+}
+
 Write-Host "Done. Output under dist\\"
 if ($UI -eq "qt") {
-  Write-Host "Built Qt EXE (staging): $builtExePath"
-  Write-Host "Main EXE (target): $mainExePath"
+  Write-Host "Built Qt EXE (build staging): $builtExePath"
+  Write-Host "Qt EXE (dist_qt target): $qtStagingExePath"
+  Write-Host "Main EXE (dist target): $mainExePath"
 } else {
   Write-Host "Main EXE: $builtExePath"
 }

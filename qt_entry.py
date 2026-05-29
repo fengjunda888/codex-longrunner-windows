@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import re
@@ -41,6 +42,52 @@ def _qt_log(msg: str) -> None:
         path.open("a", encoding="utf-8").write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
     except Exception:
         return
+
+
+def _install_exception_hooks() -> None:
+    """Make uncaught exceptions observable (log + traceback)."""
+
+    def _sys_excepthook(exc_type, exc, tb) -> None:
+        try:
+            _qt_log(f"UNCAUGHT: {getattr(exc_type, '__name__', str(exc_type))}: {exc}")
+            _qt_log("".join(traceback.format_exception(exc_type, exc, tb)))
+        except Exception:
+            return
+
+    try:
+        sys.excepthook = _sys_excepthook
+    except Exception:
+        pass
+
+    # Python 3.8+
+    try:
+        def _threading_excepthook(args) -> None:  # type: ignore[no-redef]
+            try:
+                _qt_log(
+                    f"THREAD_UNCAUGHT: {getattr(args, 'thread', None)}: "
+                    f"{getattr(getattr(args, 'exc_type', None), '__name__', args.exc_type)}: {args.exc_value}"
+                )
+                _qt_log("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+            except Exception:
+                return
+
+        threading.excepthook = _threading_excepthook  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+def _enable_faulthandler() -> None:
+    try:
+        path = _qt_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", errors="replace") as f:
+            faulthandler.enable(file=f, all_threads=True)
+    except Exception:
+        return
+
+
+_install_exception_hooks()
+_enable_faulthandler()
 
 
 try:
@@ -2621,6 +2668,29 @@ class EditorWindow(QWidget):
 
 
 def main() -> int:
+    if "--selftest" in sys.argv:
+        _qt_log("SELFTEST_START")
+        try:
+            import importlib
+
+            # qfluentwidgets.common.image_utils imports numpy/scipy at module import time.
+            importlib.import_module("qfluentwidgets.common.image_utils")
+
+            # Core app modules should import cleanly (catches common refactor breakage).
+            import longrunner.appserver_runner  # noqa: F401
+            import longrunner.desktop_ui_runner  # noqa: F401
+            import longrunner.gui  # noqa: F401
+            import longrunner.mobile_server  # noqa: F401
+
+            # Basic path sanity (should not raise).
+            _ = default_settings_path()
+            _qt_log("SELFTEST_OK")
+            return 0
+        except Exception as exc:
+            _qt_log(f"SELFTEST_FAILED: {type(exc).__name__}: {exc}")
+            _qt_log(traceback.format_exc())
+            return 2
+
     app = QApplication(sys.argv)
     # Keep running when the window is hidden to tray.
     try:

@@ -56,9 +56,24 @@ def test_qt_entry_callsite() -> None:
     _assert("conversation_path" in keys, "qt_entry.py run_loop() call should include conversation_path kw")
 
 
+def test_imports() -> None:
+    """Sanity-check that core modules import without side-effects crashing.
+
+    This catches common packaging/runtime issues like renamed functions, missing
+    optional deps, or accidental top-level execution.
+    """
+    sys.path.insert(0, str(ROOT))
+    import longrunner.appserver_runner  # noqa: F401,E402
+    import longrunner.cli  # noqa: F401,E402
+    import longrunner.desktop_ui_runner  # noqa: F401,E402
+    import longrunner.gui  # noqa: F401,E402
+    import longrunner.mobile_server  # noqa: F401,E402
+
+
 def main() -> int:
     test_runner_signatures()
     test_qt_entry_callsite()
+    test_imports()
     print("selftest_offline: OK")
     return 0
 

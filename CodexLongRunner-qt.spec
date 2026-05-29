@@ -7,7 +7,15 @@ from PyInstaller.utils.hooks import collect_submodules
 _ROOT = Path(globals().get("SPECPATH", ".")).resolve()
 
 hiddenimports = []
-hiddenimports += collect_submodules('longrunner')
+# Keep Qt build lean: include only the longrunner modules used by qt_entry.py.
+# (Avoid pulling in the legacy Tk UI and its dependency surface.)
+hiddenimports += [
+    "longrunner.appserver_runner",
+    "longrunner.desktop_ui_runner",
+    "longrunner.mobile_server",
+    "longrunner.paths",
+    "longrunner.power",
+]
 hiddenimports += collect_submodules('qfluentwidgets')
 
 a = Analysis(

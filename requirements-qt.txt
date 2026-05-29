@@ -1,0 +1,28 @@
+# Frozen Qt build/runtime dependencies (Windows)
+#
+# Source of truth for release builds:
+# - `.venv312` is expected to contain these versions.
+# - Regenerate with: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\freeze-qt-requirements.ps1`
+#
+# Notes:
+# - Keep this file committed so Qt builds are reproducible and reviewable.
+altgraph==0.17.5
+colorthief==0.2.1
+darkdetect==0.8.0
+numpy==2.4.6
+packaging==26.2
+pefile==2024.8.26
+pillow==12.2.0
+pyinstaller==6.20.0
+pyinstaller-hooks-contrib==2026.5
+PySide6==6.11.1
+PySide6-Fluent-Widgets==1.11.2
+PySide6_Addons==6.11.1
+PySide6_Essentials==6.11.1
+PySideSix-Frameless-Window==0.8.1
+pywin32==311
+pywin32-ctypes==0.2.3
+scipy==1.17.1
+setuptools==82.0.1
+shiboken6==6.11.1
+

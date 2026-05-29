@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import ctypes
+import faulthandler
 import json
 import msvcrt
 import os
@@ -26,6 +27,23 @@ LRESULT = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c
 HCURSOR = getattr(wintypes, "HCURSOR", wintypes.HANDLE)
 
 APP_VERSION = "0.6.75"
+
+_FAULT_LOG_FH = None
+
+
+def _enable_faulthandler_tk() -> None:
+    global _FAULT_LOG_FH
+    if _FAULT_LOG_FH is not None:
+        return
+    try:
+        # Keep a dedicated file so fatal errors are still observable under PyInstaller.
+        log_path = _default_settings_path().parent / "tk.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        _FAULT_LOG_FH = log_path.open("a", encoding="utf-8", errors="replace")
+        faulthandler.enable(file=_FAULT_LOG_FH, all_threads=True)
+    except Exception:
+        _FAULT_LOG_FH = None
+        return
 
 DEFAULT_THRESHOLD_PCT = 75
 DEFAULT_MODEL = "gpt-5.5"
@@ -4675,6 +4693,7 @@ class LongRunnerApp:
 
 
 def main() -> None:
+    _enable_faulthandler_tk()
     root = tk.Tk()
     root.withdraw()
     root.configure(background=UI_BG)
