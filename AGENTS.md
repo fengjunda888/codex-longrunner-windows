@@ -994,3 +994,113 @@ un.fallback.log，也丄17起看〄17
 - `.venv312/`?`build/`?`dist/`?`dist_qt/`?`release/` ???????/?????????? git?
 - Codex UI ?????????????????? `.gitignore` + ?????????????????????
 - ???????`codex/qt-modern-clean` ?????????????????????
+
+---
+
+# 2026-05-29 运行稳定性与可诊断性硬化追加（只追加，不改写上文）
+
+> 目标：尽量杜绝“莫名其妙停止/点一下就停/看起来卡住但没有原因”，并把任何异常都变成**可定位**（有日志、有 traceback、有退出码含义、有门禁防回归）。
+
+## 一、入口与 UI 规则（现行）
+
+- **Qt 版作为唯一入口**：`qt_entry.py` 继续是默认入口与默认打包目标。
+- **Tk 源码保留但不暴露/不默认使用**：`longrunner/gui.py`（Tk）仍保留在仓库中，但不会被按钮/打包入口触发；仅在显式选择 Tk 构建/入口时才会使用。
+
+## 二、曾出现的“点 Run 秒停”根因与防回归
+
+- 根因：Qt 入口曾向 `longrunner.appserver_runner.run_loop()` 传入了已不存在/不接受的关键字参数（典型为 `conversation_dir=`），导致 `TypeError: unexpected keyword argument ...`，表现为点击 Run 立刻停止。
+- 防回归措施：
+  - runner 入口（`run_loop` / `run_ui_loop`）增加 `**unexpected_kwargs` 兼容兜底：遇到未知参数不会 TypeError 秒崩，而是写 `run.log` + 写对话事件 `NEEDS_USER`，并用非 0 返回码退出。
+  - 新增/集成离线门禁：`scripts/validate-runner-interfaces.ps1` + `scripts/selftest_offline.py` + `scripts/smoke-offline.ps1`，用于在打包/自检阶段提前发现“调用参数与函数签名漂移”。
+
+## 三、日志体系与排障路径（现行）
+
+- **Qt 侧日志**：`qt.log`（位置：`%APPDATA%\\CodexLongRunner\\qt.log`，用于记录 Qt UI 侧吞异常、托盘、回调、渲染失败等）。
+- **Tk 侧日志**：`gui.log`（位置：`%APPDATA%\\CodexLongRunner\\gui.log`，即使 Tk 不作为入口也保持可诊断，避免源码黑洞）。
+- **每项目 runner 日志**：`run.log`（位于项目 `.longrunner\\logs\\run.log` 目录树下；Qt UI 状态栏/退出状态会提示该路径）。
+- 关键原则：高频路径使用**节流（throttle）**写日志，避免刷爆日志导致卡顿；关键异常点尽量写入 traceback（`_qt_log_exc` / `traceback.format_exc()`）。
+
+## 四、线程/后台任务“静默失败”处理规则（现行）
+
+- Qt runner 线程：
+  - runner 线程退出会写 `RUNNER_THREAD_EXIT` 到 `qt.log`，避免线程悄悄结束无痕。
+  - 多处托盘/关闭回调/通知失败已从仅写常量字符串升级为带 traceback 的 `_qt_log_exc(...)`，便于定位“点击无反应/托盘无提示”等问题。
+- app-server stdout/stderr 线程：
+  - `_read_stdout` / `_read_stderr` 增加顶层 `BaseException` 捕获，线程崩溃会写完整 traceback 到 `run.log`，并 best-effort 向队列写入内部事件以避免主循环无限等待。
+  - 关闭 app-server 进程时（terminate/kill/wait/taskkill）失败会写入更完整的异常细节到 `run.log`，避免只有一句 “failed”。
+- Windows UI driver 模式（`longrunner/desktop_ui_runner.py`）：
+  - rollout（`.codex/sessions/*.jsonl`）扫描/读取/解析失败增加节流 warning 写入 `run.log`。
+  - “长时间无输出”会写节流 warning（active rollout path/startSize 等上下文），避免表现为“像停了”但 `run.log` 没线索。
+- Tk（`longrunner/gui.py`）：
+  - 对话/计划尾读、事件解析、增量读取失败等路径补齐节流日志与丢弃计数（`dropped/kept`），避免 UI 显示空白但原因被吞掉。
+
+## 五、离线自检/门禁（建议保持为必跑）
+
+- `scripts/smoke-offline.ps1`：离线冒烟门禁（接口校验、已知脚枪 grep、禁止关键模块 `except/pass`、禁止 Qt 状态误导等）。
+- `scripts/selftest_offline.py`：Python 侧自检（AST/inspect 强约束 runner 入口兼容策略、禁止特定 footgun 参数等）。
+- `scripts/validate-runner-interfaces.ps1`：检查 Qt/Tk 调用 runner 的关键字参数与 runner 函数签名一致性；不一致直接失败。
+
+## 六、Mobile server（补充）
+
+- `longrunner/mobile_server.py` 的 LAN IP 探测为 best-effort，但已加入 30 秒节流 warning（写到 `stderr`），避免 IP 探测异常完全无痕。
+
+
+---
+
+# 2026-05-29 运行稳定性与可诊断性硬化追加（只追加）
+
+> 目标：最大限度降低“点一下就停 / 运行途中莫名其妙停止 / 停了但没原因”的概率；即使发生异常，也必须能在日志中快速定位根因，避免静默失败。
+
+## 一、入口与 UI 选择（必须保持）
+
+- Qt 版作为唯一入口（Tk 源码保留但不暴露/不作为按钮入口/不作为打包入口触发）。
+- Tk 相关代码不删，但默认构建与发布以 Qt 为准；Tk 仅在显式参数/显式 spec 下构建。
+
+## 二、曾经出现的“点 Run 秒停”根因与防回归措施
+
+- 根因：Qt 入口曾向 `longrunner.appserver_runner.run_loop()` 传入未支持的关键字参数（典型是 `conversation_dir=`），触发 `TypeError: unexpected keyword argument`，表现为“点 Run 直接停”。
+- 防回归（离线门禁 + 运行时兜底双保险）：
+  - `scripts/validate-runner-interfaces.ps1`：静态校验 Qt/Tk 调用 `run_loop` / `run_ui_loop` 的关键字参数集合必须与函数签名一致，不一致则失败。
+  - `scripts/selftest_offline.py`：Python 级自检（AST/inspect）约束 runner entrypoints 的兼容性要求（例如必须接收 `**unexpected_kwargs` 且放在签名末尾）。
+  - runner 运行时兜底：`run_loop()` / `run_ui_loop()` 接收未知 kwarg 时不再直接崩溃，而是写 `run.log` + 写 `NEEDS_USER` 事件并返回非 0 rc（用于让 UI 显示“Exited N”并给出日志路径）。
+
+## 三、日志与“停止原因可见”策略（必须保持）
+
+- 任何 `except Exception:` 禁止“静默吞掉导致界面还能跑但功能悄悄失效”：
+  - Qt：关键线程/托盘/关闭回调/设置读写等异常写入 `qt.log`，并尽量带 traceback（`_qt_log_exc`）；高频点采用节流 warning（`_qt_warn_*_throttled`）避免刷爆日志。
+  - Tk：关键 after 回调、后台线程 apply 调度失败、对话/计划尾读与事件解析失败写入 `gui.log`，并节流（避免卡顿与刷屏）。
+  - runner：顶层与关键后台线程（app-server stdout/stderr reader）异常写入 `run.log`，并在必要时投递内部队列事件避免主循环无限等待。
+- UI 不允许“无条件 Finished”：
+  - Qt UI 必须区分 `Finished`（rc=0）与 `Exited N / Crash`（rc!=0），并在状态文案中提示 `qt.log` 与项目 `run.log` 的路径线索。
+
+## 四、UI driver（Windows UI 驱动模式）“假停/无输出”的诊断补强
+
+- `longrunner/desktop_ui_runner.py` 增强了 rollout/jsonl 读取链路的节流日志：
+  - 扫描 `.codex/sessions` 失败、rollout 读文件失败、JSON 解析错误计数、长时间无输出等情况会写入项目 `run.log`（节流），避免 UI driver 模式表现为“卡住/停了”但无原因。
+- token 估算读取失败（state sqlite）为 best-effort：不影响运行，但会在项目 `run.log` 留节流 warning 线索。
+
+## 五、移动端控制（MobileControlServer）补充
+
+- LAN IP 探测为 best-effort：失败不影响主流程，但会节流输出 warning（避免“地址异常/打不开但无迹可循”）。
+
+## 六、离线门禁/自检脚本（建议打包前必跑）
+
+- `scripts/smoke-offline.ps1`：快速离线冒烟（接口校验、已知 footgun、关键静默吞异常模式、防误导状态文案）。
+- `scripts/validate-runner-interfaces.ps1`：入口参数与 runner 签名一致性校验。
+- `scripts/selftest_offline.py`：Python 自检（签名/兼容性约束与已知危险调用模式）。
+
+## 七、排查“停了/卡了”的优先日志顺序（建议）
+
+1. Qt：`%APPDATA%\\CodexLongRunner\\qt.log`
+2. 项目：项目根目录下 LongRunner 日志目录中的 `run.log`（UI 状态文案会给路径提示）
+3. Tk（如有人手工运行 Tk）：`%APPDATA%\\CodexLongRunner\\gui.log`
+
+## 八、当前版本信息（以源码为准）
+
+- `VERSION` 当前为：`0.6.75`
+
+---
+
+# 2026-05-29 AGENTS 维护说明（只追加）
+
+- 说明：本文件在 2026-05-29 的“运行稳定性与可诊断性硬化追加”内容出现过重复粘贴；为避免误解，后续若再次遇到同名标题重复，请以**最后一次出现**的同名标题内容为准。

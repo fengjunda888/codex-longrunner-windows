@@ -10,7 +10,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _read(path: pathlib.Path) -> str:
-    return path.read_text(encoding="utf-8")
+    # Some files may start with a UTF-8 BOM; tolerate it for AST parsing.
+    return path.read_text(encoding="utf-8-sig")
 
 
 def _assert(condition: bool, message: str) -> None:
@@ -64,4 +65,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

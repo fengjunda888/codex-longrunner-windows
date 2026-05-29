@@ -161,6 +161,8 @@ if (-not $SkipSelfTest.IsPresent) {
   if (Test-Path -LiteralPath $py313) {
     $selfTestPy = $py313
   }
+  # Avoid permission-related failures writing __pycache__ in some environments.
+  $env:PYTHONDONTWRITEBYTECODE = "1"
   & $selfTestPy $selfTestScript
   if ($LASTEXITCODE -ne 0) {
     throw "Offline self-test failed (see output above)."

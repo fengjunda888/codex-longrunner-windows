@@ -12,61 +12,9 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QCloseEvent, QCursor, QFont, QFontDatabase, QIcon
-from PySide6.QtWidgets import (
-    QApplication,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QSplitter,
-    QMessageBox,
-    QSizePolicy,
-    QSystemTrayIcon,
-    QToolButton,
-    QVBoxLayout,
-    QWidget,
-)
-from qfluentwidgets import (
-    BodyLabel,
-    CaptionLabel,
-    CardWidget,
-    CheckBox,
-    ComboBoxSettingCard,
-    ComboBox,
-    CommandBar,
-    FlowLayout,
-    FluentIcon as FIF,
-    FluentWindow,
-    MSFluentTitleBar,
-    InfoBar,
-    InfoBarPosition,
-    isDarkTheme,
-    LineEdit,
-    NavigationItemPosition,
-    PrimaryPushButton,
-    PushButton,
-    ScrollArea,
-    SubtitleLabel,
-    SwitchSettingCard,
-    TabBar,
-    TextEdit,
-    Theme,
-    ThemeColor,
-    ToolButton,
-    setThemeColor,
-    setTheme,
-)
-from qfluentwidgets.common.config import OptionsConfigItem, OptionsValidator
 import weakref
 
 from longrunner.paths import default_settings_path
-from longrunner.appserver_runner import run_loop
-from longrunner.mobile_server import MobileControlServer
-from longrunner.power import SleepBlocker
 
 
 def _qt_log_path() -> Path:
@@ -77,9 +25,6 @@ def _qt_log_path() -> Path:
         return base / "qt.log"
     except Exception:
         return Path.cwd() / "qt.log"
-
-def _default_settings_path() -> Path:
-    return default_settings_path()
 
 
 def _qt_log_path_str() -> str:
@@ -96,6 +41,85 @@ def _qt_log(msg: str) -> None:
         path.open("a", encoding="utf-8").write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
     except Exception:
         return
+
+
+try:
+    from PySide6.QtCore import QTimer, Qt, Signal
+    from PySide6.QtGui import QAction, QColor, QCloseEvent, QCursor, QFont, QFontDatabase, QIcon
+    from PySide6.QtWidgets import (
+        QApplication,
+        QFileDialog,
+        QFrame,
+        QGridLayout,
+        QHBoxLayout,
+        QLabel,
+        QMenu,
+        QSplitter,
+        QMessageBox,
+        QSizePolicy,
+        QSystemTrayIcon,
+        QToolButton,
+        QVBoxLayout,
+        QWidget,
+    )
+except BaseException as exc:
+    _qt_log(f"FATAL: PySide6 import failed: {type(exc).__name__}: {exc}")
+    _qt_log(traceback.format_exc())
+    sys.stderr.write(
+        "CodexLongRunner (Qt) failed to start: missing or broken dependency PySide6.\n"
+        f"See: {_qt_log_path_str()}\n"
+    )
+    raise SystemExit(2)
+
+
+try:
+    from qfluentwidgets import (
+        BodyLabel,
+        CaptionLabel,
+        CardWidget,
+        CheckBox,
+        ComboBoxSettingCard,
+        ComboBox,
+        CommandBar,
+        FlowLayout,
+        FluentIcon as FIF,
+        FluentWindow,
+        MSFluentTitleBar,
+        InfoBar,
+        InfoBarPosition,
+        isDarkTheme,
+        LineEdit,
+        NavigationItemPosition,
+        PrimaryPushButton,
+        PushButton,
+        ScrollArea,
+        SubtitleLabel,
+        SwitchSettingCard,
+        TabBar,
+        TextEdit,
+        Theme,
+        ThemeColor,
+        ToolButton,
+        setThemeColor,
+        setTheme,
+    )
+    from qfluentwidgets.common.config import OptionsConfigItem, OptionsValidator
+except BaseException as exc:
+    _qt_log(f"FATAL: qfluentwidgets import failed: {type(exc).__name__}: {exc}")
+    _qt_log(traceback.format_exc())
+    sys.stderr.write(
+        "CodexLongRunner (Qt) failed to start: missing or broken dependency qfluentwidgets.\n"
+        f"See: {_qt_log_path_str()}\n"
+    )
+    raise SystemExit(2)
+
+from longrunner.appserver_runner import run_loop
+from longrunner.mobile_server import MobileControlServer
+from longrunner.power import SleepBlocker
+
+
+def _default_settings_path() -> Path:
+    return default_settings_path()
 
 
 _QT_WARN_THROTTLE: dict[str, float] = {}

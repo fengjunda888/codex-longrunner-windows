@@ -19,6 +19,7 @@ runner.lock
 *.log
 *.tmp
 *.temp
+sync.ffs_lock
 
 .DS_Store
 Thumbs.db

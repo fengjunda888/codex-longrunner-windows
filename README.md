@@ -77,6 +77,12 @@ codex --version
 
 This repository keeps the legacy Tk UI source for compatibility, but the default release build targets the Qt UI (`qt_entry.py`).
 
+Recommended preflight (offline; no network required):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\smoke-offline.ps1 -ProjectRoot .
+```
+
 ### Build Qt (Default)
 
 ```powershell
@@ -188,7 +194,8 @@ If you publish installer-only releases, use names like:
 When reporting problems, attach:
 
 - a screenshot
-- the run log
+- the run log (project `run.log`)
+- the Qt UI log (`%APPDATA%\\CodexLongRunner\\qt.log`)
 - the conversation record if relevant
 
 Contact:

@@ -79,5 +79,12 @@ if ($qtText -match 'state\.last_status\s*=\s*"Finished"\s*$') {
   throw "qt_entry.py sets last_status='Finished' unconditionally; this can hide nonzero exits."
 }
 
+Write-Host "6) Syntax check (AST parse; no pyc writes)..."
+$selfTestPy = (Join-Path $root ".venv\\Scripts\\python.exe")
+if (-not (Test-Path -LiteralPath $selfTestPy)) { $selfTestPy = "python" }
+$env:PYTHONDONTWRITEBYTECODE = "1"
+& $selfTestPy (Join-Path $root "scripts\\syntax_offline.py") $root
+if ($LASTEXITCODE -ne 0) { throw "syntax check failed" }
+
 Write-Host "OK" -ForegroundColor Green
 exit 0
