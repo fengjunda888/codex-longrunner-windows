@@ -1104,3 +1104,95 @@ un.fallback.log，也丄17起看〄17
 # 2026-05-29 AGENTS 维护说明（只追加）
 
 - 说明：本文件在 2026-05-29 的“运行稳定性与可诊断性硬化追加”内容出现过重复粘贴；为避免误解，后续若再次遇到同名标题重复，请以**最后一次出现**的同名标题内容为准。
+
+---
+
+# 2026-05-29 项目知识沉淀（追加补全，勿改旧内容）
+
+> 目标：最大限度降低“启动秒退/静默失败/不可诊断/不可复现”的概率；即使出错，也必须留下足够线索（日志 + 退出码 + 自测门禁）。
+
+## 1) 项目入口与构建现状（以源码为准）
+
+- Tk 入口：`gui_entry.py`（保留；支持 `--selftest`）
+- Qt 入口：`qt_entry.py`（当前主推；支持 `--selftest`）
+- 打包脚本：`scripts/build-exe.ps1`
+- 离线门禁：`scripts/smoke-offline.ps1`
+- 离线自测（Python）：`scripts/selftest_offline.py`
+- AST 语法检查（不写 pyc）：`scripts/syntax_offline.py`
+- 依赖冻结：`requirements-qt.txt`，更新脚本：`scripts/freeze-qt-requirements.ps1`
+- GitHub CI（离线门禁）：`.github/workflows/offline-smoke.yml`
+
+## 2) “以后不出错”的工程化定义（可验证的部分）
+
+绝对“0 错误”不可保证，但可以把风险变成可验证门禁：
+
+- 打包前：离线门禁必须通过（接口、关键字符串、语法、导入自检）。
+- 打包后：EXE 必须能运行 `--selftest` 且返回码为 0。
+- 运行中：任何致命异常必须能从日志定位（不允许吞异常导致“看起来还在跑但功能坏了”）。
+
+## 3) 自测（Selftest）约定
+
+### Qt 自测（`qt_entry.py --selftest`）
+
+- 目的：验证 Qt 运行时依赖真实可用，并尽早暴露 PyInstaller 缺隐式依赖的问题。
+- 覆盖点：
+  - 强制导入 `qfluentwidgets.common.image_utils`（该模块会在 import 时引入 `numpy/scipy` 等依赖，能快速发现缺包/漏打包）。
+  - 额外导入 `longrunner.appserver_runner/desktop_ui_runner/gui/mobile_server`，捕获“改名/漏导入”类启动即崩问题。
+  - 基础路径可用性：`default_settings_path()` 不应抛异常。
+
+### Tk 自测（`gui_entry.py --selftest`）
+
+- 目的：不启动 UI，只做关键模块导入自检，确保 Tk 版本至少不会在入口阶段秒退。
+- 覆盖点：导入 `tkinter` 与 `longrunner.appserver_runner/desktop_ui_runner/gui/mobile_server`。
+
+## 4) 日志与“可诊断性”约定（路径固定，便于让用户上传）
+
+### Qt 侧日志
+
+- `%APPDATA%\\CodexLongRunner\\qt.log`
+- 用途：
+  - Qt 入口依赖缺失（PySide6/qfluentwidgets）时必须写入并以非 0 退出。
+  - 未捕获异常（主线程/子线程）必须写入 traceback。
+  - `faulthandler` 启用后，底层 fatal（例如崩溃）尽量留下 traceback。
+
+### Tk 入口日志
+
+- `%APPDATA%\\CodexLongRunner\\gui_entry.log`
+- 用途：`gui_entry.py` 入口未捕获异常与自测结果记录（`SELFTEST_OK`）。
+
+### Tk UI 侧 fatal 日志
+
+- `%APPDATA%\\CodexLongRunner\\tk.log`
+- 用途：`longrunner/gui.py` 启用 `faulthandler` 后，尽量为 Tk UI 的底层 fatal 留下线索。
+
+### 项目运行日志（每个项目/每次运行的核心线索）
+
+- `run.log`（通常位于项目根目录的 `tools\\codex-longrunner\\.longrunner\\run.log`；UI 状态文案会提示具体路径）
+- 用途：runner/app-server/UI driver 的执行链路、错误分类、重试与暂停原因。
+
+## 5) 打包脚本关键约束（`scripts/build-exe.ps1`）
+
+- 默认会在构建完成后对“版本号 EXE”执行 `--selftest`，失败则构建失败（可快速拦截坏包）。
+- 为避免 Windows 文件锁导致 dist 覆盖失败：先输出到 `build\\dist_qt-staging` 再复制到 `dist_qt` / `dist`。
+- 离线自测执行时设置 `PYTHONDONTWRITEBYTECODE=1`，避免 `.pyc` 写入导致的权限/锁问题误报。
+- 会提示是否存在正在运行的 `CodexLongRunner*.exe` 进程（这类情况很容易导致覆盖失败或用户误以为“更新没生效”）。
+
+## 6) 离线门禁（`scripts/smoke-offline.ps1`）包含的硬性检查点
+
+- runner 接口一致性校验（validate-runner-interfaces）。
+- 禁止出现已知“秒退 footgun”字符串（例如 `conversation_dir=`）。
+- 禁止关键模块出现 `except Exception: pass` 静默吞异常。
+- 必须包含 Qt/Tk 的 `--selftest` 标记与 `SELFTEST_OK` 约定。
+- AST 语法解析全仓 `.py`（不写 pyc）。
+- 运行 `scripts/selftest_offline.py` 进行导入/签名自检。
+
+## 7) 依赖冻结与可复现构建
+
+- `requirements-qt.txt`：用于记录 Qt 打包运行时依赖，减少“本机能跑、别人不能跑”。
+- `scripts/freeze-qt-requirements.ps1`：从 `.venv312` 的 `pip freeze` 生成/更新冻结文件（只在需要时执行）。
+
+## 8) 实操建议（给后续维护者）
+
+- 改动 runner 函数签名、入口参数、跨模块抽函数后：先跑 `scripts/smoke-offline.ps1` 再打包。
+- 打包后：先跑 EXE `--selftest` 再交付给用户。
+- 用户反馈“秒退/卡住/没输出”时：优先让用户提供 `qt.log` / `tk.log` / `gui_entry.log` + 该项目的 `run.log`。
